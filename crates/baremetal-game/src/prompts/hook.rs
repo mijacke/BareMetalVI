@@ -26,8 +26,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use baremetal_formats::gfx;
 
 use super::{
-    Exported, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style, census,
-    font::Fonts, icon_class, icon_number, with_alternates,
+    Exported, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, LOOKS, Refusal, Style, census,
+    font::Fonts, icon_class, icon_number, read_icons, with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -36,7 +36,8 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB, and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
+/// The most distinct icon movies redrawn in one run, each in every look of
+/// [`LOOKS`]; the title has one.
 const MOST_DRAWN: usize = 8;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
@@ -132,13 +133,7 @@ fn pick() -> Option<Style> {
 static LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn choice_code(style: Option<Style>) -> u8 {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-        Some(Style::MenuKeys) => 4,
-    }
+    look_index(style) as u8
 }
 
 /// Logs what the title loads the icon movie with, when it changed.
@@ -460,8 +455,12 @@ fn redrawn(
         if refused_before(&kept) {
             return Ok(None);
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+        if kept.drawn.len() >= MOST_DRAWN * LOOKS.len() {
             drop(kept);
+            // With no room left the movie is not redrawn, so nothing else says what it is.
+            if matches!(read_icons(original), Err(Refusal::NotIconMovie)) {
+                return Err(NotIconMovie);
+            }
             warn_once(Warning::TooManyMovies);
             return Ok(None);
         }
@@ -502,7 +501,7 @@ fn redrawn(
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !refused_before(&kept) {
+    if kept.refused.len() < MOST_DRAWN * LOOKS.len() && !refused_before(&kept) {
         kept.refused.push((style, original.into()));
     }
     drop(kept);
@@ -544,7 +543,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
+        if kept.combined.len() >= MOST_DRAWN * LOOKS.len() {
             return base_movie;
         }
     }
@@ -575,6 +574,25 @@ fn combined(
     movie
 }
 
+/// The copies of `original` redrawn in those of `styles` it can be drawn in,
+/// perhaps none; `None` when it is not the icon movie.
+fn redrawn_looks(
+    original: &[u8],
+    styles: &[Style],
+    fonts: &OnceCell<Fonts>,
+) -> Option<Vec<(Style, &'static [u8])>> {
+    let mut looks = Vec::new();
+    for &style in styles {
+        match redrawn(original, style, fonts) {
+            Ok(Some(copy)) => looks.push((style, copy)),
+            Ok(None) => {}
+            // No other style makes it the icon movie.
+            Err(NotIconMovie) => return None,
+        }
+    }
+    Some(looks)
+}
+
 /// Keeps the copies served of the movie at `memory` when it is the icon
 /// movie (one per look of [`styles`] that could be drawn, and the title's
 /// own), and forgets what the store kept under its tag before.
@@ -587,18 +605,12 @@ unsafe fn keep(memory: &InMemory) {
     let original = unsafe { copy_of(memory) };
     let fonts = OnceCell::new();
     let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
-    if let Some(original) = &original {
-        let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
-        for &style in styles() {
-            match self::redrawn(original, style, &fonts) {
-                Ok(Some(copy)) => redrawn.push((style, copy)),
-                Ok(None) => {}
-                // No other style makes it the icon movie.
-                Err(NotIconMovie) => break,
-            }
-        }
+    if let Some(original) = &original
+        && let Some(redrawn) = redrawn_looks(original, styles(), &fonts)
+    {
+        // Counted also when nothing could be drawn: then the count is what says why.
+        census::movie_read(original);
         if !redrawn.is_empty() {
-            census::movie_read(original);
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
@@ -715,9 +727,9 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; super::LOOKS.len()] =
-    [const { AtomicU64::new(0) }; super::LOOKS.len()];
+static EXPORTED: [AtomicU64; LOOKS.len()] = [const { AtomicU64::new(0) }; LOOKS.len()];
 
+/// The place of `style` in [`LOOKS`].
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
@@ -1016,13 +1028,7 @@ mod tests {
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
-        let code = match style {
-            None => 0,
-            Some(Style::KeyCaps) => 1,
-            Some(Style::PlayStation) => 2,
-            Some(Style::Nintendo) => 3,
-            Some(Style::MenuKeys) => 4,
-        };
+        let code = super::choice_code(style);
         WANTED.store(code, Ordering::Relaxed);
     }
 
@@ -1205,6 +1211,51 @@ mod tests {
             ),
             own
         );
+    }
+
+    /// `title_like` with one more tag (a background colour) at its start.
+    fn another_icon_movie() -> Vec<u8> {
+        let movie = title_like();
+        let colour = super::super::fixtures::tag(9, &[1, 2, 3]);
+        let mut movie = [&movie[..13], &colour, &movie[13..]].concat();
+        let len = movie.len() as u32;
+        movie[4..8].copy_from_slice(&len.to_le_bytes());
+        movie
+    }
+
+    #[test]
+    fn two_different_icon_movies_are_drawn_in_every_look() {
+        let fonts = std::cell::OnceCell::new();
+        let styles: Vec<Style> = super::LOOKS.into_iter().flatten().collect();
+        for movie in [title_like(), another_icon_movie()] {
+            let looks = super::redrawn_looks(&movie, &styles, &fonts).unwrap();
+            let drawn: Vec<Style> = looks.iter().map(|(style, _)| *style).collect();
+            assert_eq!(drawn, styles);
+        }
+    }
+
+    #[test]
+    fn an_icon_movie_nothing_can_be_drawn_in_is_still_known_as_one() {
+        let icons = super::super::fixtures::known_icons();
+        let mut parts = super::super::fixtures::parts(&icons);
+        // A sprite with no class draws every icon's back shape too, so each keeps its picture.
+        let backs = (1..).zip(&icons);
+        let places =
+            backs.map(|(depth, (_, shapes))| super::super::fixtures::place(depth, shapes[0]));
+        parts.sprites.push((100, places.collect()));
+        let fonts = std::cell::OnceCell::new();
+        let styles = [Style::KeyCaps, Style::MenuKeys];
+        let looks = super::redrawn_looks(&parts.movie(), &styles, &fonts);
+        assert_eq!(looks.map(|looks| looks.len()), Some(0));
+        let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
+        assert!(super::redrawn_looks(&other, &styles, &fonts).is_none());
+    }
+
+    #[test]
+    fn each_look_has_its_own_place_in_the_list() {
+        for (place, style) in super::LOOKS.into_iter().enumerate() {
+            assert_eq!(super::look_index(style), place, "{style:?}");
+        }
     }
 
     /// What the stand-in lookup answers for a name of ours.
