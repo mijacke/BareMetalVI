@@ -40,9 +40,8 @@ enum Why {
     UnreadMovie,
     /// No gamepad control is known for its number.
     UnknownNumber,
-    /// Some look drew nothing for it, which the log names: no key for its control there, or a letter without an
-    /// outline. Other looks may draw it.
-    LeftInSomeLook,
+    /// No key look drew it: its control has no key in any, or a letter without an outline.
+    LeftByEveryKeyLook,
     /// No icon movie read so far has its number.
     NotInTheMovie,
 }
@@ -60,10 +59,10 @@ struct Icon {
     why: Option<Why>,
 }
 
-/// The icons of `movie` by number, the first class of a number counting; and how many of its classes are no numbered
+/// The icons of a movie by number, the first class of a number counting; and how many of its classes are no numbered
 /// icon. `None` when the movie cannot be read.
-fn icons(movie: &[u8]) -> Option<(BTreeMap<u32, Icon>, usize)> {
-    let movie = Movie::parse(movie)?;
+fn icons(bytes: &[u8]) -> Option<(BTreeMap<u32, Icon>, usize)> {
+    let movie = Movie::parse(bytes)?;
     let sprites = movie.sprites()?;
     // How often each shape is drawn; `None` when something is placed that is not read.
     let uses = uses(&sprites, &movie.timeline()?).filter(|_| !movie.defines_buttons());
@@ -84,10 +83,10 @@ fn icons(movie: &[u8]) -> Option<(BTreeMap<u32, Icon>, usize)> {
             let sprite = sprites.get(&id).copied();
             let still = sprite.and_then(still_shapes);
             let known = controls(number).is_some();
+            let shapes = sprite.map(placed).unwrap_or_default();
             Icon {
                 known,
                 still: still.is_some(),
-                shapes: sprite.map(placed).unwrap_or_default(),
                 why: match (sprite, still) {
                     _ if uses.is_none() => Some(Why::UnreadMovie),
                     (None, _) => Some(Why::NoSprite),
@@ -96,6 +95,7 @@ fn icons(movie: &[u8]) -> Option<(BTreeMap<u32, Icon>, usize)> {
                     (_, Some(shapes)) if !shapes.iter().all(own) => Some(Why::SharesAShape),
                     _ => (!known).then_some(Why::UnknownNumber),
                 },
+                shapes,
             }
         });
     }
@@ -157,8 +157,10 @@ struct Census {
     movies: BTreeSet<u64>,
     /// Their icons by number.
     icons: BTreeMap<u32, Icon>,
-    /// The icons that could be drawn anew and that a look left as they were.
-    left: BTreeSet<u32>,
+    /// The key looks drawn.
+    looks: Vec<Style>,
+    /// The icons that could be drawn anew and that key looks left as they were, with those looks.
+    left: BTreeMap<u32, Vec<Style>>,
     /// The icons the title looked up, so the ones it showed.
     shown: BTreeSet<u32>,
     /// Lookups of a number above [`HIGHEST_LIVE`], and of a class that ends in no number.
@@ -181,7 +183,8 @@ impl Census {
         Self {
             movies: BTreeSet::new(),
             icons: BTreeMap::new(),
-            left: BTreeSet::new(),
+            looks: Vec::new(),
+            left: BTreeMap::new(),
             shown: BTreeSet::new(),
             lookups_above: 0,
             lookups_without_number: 0,
@@ -215,22 +218,50 @@ impl Census {
         }
     }
 
-    /// Why the icon keeps its gamepad picture, as far as known now; `None` when it does not.
-    fn why(&self, number: u32) -> Option<Why> {
-        match self.icons.get(&number) {
-            None => Some(Why::NotInTheMovie),
-            Some(icon) => icon
-                .why
-                .or_else(|| self.left.contains(&number).then_some(Why::LeftInSomeLook)),
+    /// Notes a key look drawn, and the icons it left as they were.
+    fn look_drawn(&mut self, style: Style, left: &BTreeSet<u32>) {
+        let note = |looks: &mut Vec<Style>| {
+            if !looks.contains(&style) {
+                looks.push(style);
+            }
+        };
+        note(&mut self.looks);
+        for &number in left {
+            note(self.left.entry(number).or_default());
         }
     }
 
-    /// The icons shown that keep their gamepad picture.
+    /// Why the icon keeps its gamepad picture in every key look, as far as known now; `None` when one draws it.
+    fn why(&self, number: u32) -> Option<Why> {
+        let Some(icon) = self.icons.get(&number) else {
+            return Some(Why::NotInTheMovie);
+        };
+        let left = self.left.get(&number);
+        let by_every = left.is_some_and(|looks| looks.len() == self.looks.len());
+        icon.why
+            .or_else(|| by_every.then_some(Why::LeftByEveryKeyLook))
+    }
+
+    /// The key looks that left the icon as it was while another drew it.
+    fn left_by(&self, number: u32) -> &[Style] {
+        match (self.why(number), self.left.get(&number)) {
+            (None, Some(looks)) => looks,
+            _ => &[],
+        }
+    }
+
+    /// The icons shown that keep their gamepad picture in every key look.
     fn shown_and_kept(&self) -> BTreeMap<u32, Why> {
-        self.shown
-            .iter()
+        let shown = self.shown.iter();
+        shown
             .filter_map(|&number| Some((number, self.why(number)?)))
             .collect()
+    }
+
+    /// The icons shown that only some key looks left as they were, with those looks.
+    fn shown_and_left(&self) -> BTreeMap<u32, &[Style]> {
+        let shown = self.shown.iter().map(|&n| (n, self.left_by(n)));
+        shown.filter(|(_, looks)| !looks.is_empty()).collect()
     }
 }
 
@@ -282,27 +313,42 @@ pub(super) fn movie_read(movie: &[u8]) {
     }
 }
 
-/// `redrawn` is `movie` drawn in `style`. Logs the icons that the style could draw and did not.
-#[expect(
-    dead_code,
-    reason = "the hook calls it where a look was drawn; that line comes with the join"
+/// `redrawn` is `movie` drawn in `style`. Logs the icons that a key look could draw and left as they were: it has no
+/// key for their control, or a letter is missing, which has a line of its own. A pad's look is not counted. It leaves
+/// sticks and others on purpose, as the title's pictures of them are a pad's too.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the hook calls it where a look was drawn; that line comes with the join"
+    )
 )]
 pub(super) fn look_drawn(style: Style, movie: &[u8], redrawn: &[u8]) {
-    let left = left(movie, redrawn);
-    if left.is_empty() {
+    if matches!(style, Style::PlayStation | Style::Nintendo) {
         return;
     }
-    tracing::info!(look = ?style, icons = ?left, "prompts: a look leaves icons as they were");
-    census().left.extend(left);
+    let left = left(movie, redrawn);
+    let mut census = census();
+    census.look_drawn(style, &left);
+    let missing_letters = census.missing_letters.len();
+    drop(census);
+    if !left.is_empty() {
+        tracing::info!(
+            look = ?style,
+            icons = ?left,
+            missing_letters,
+            "prompts: a key look leaves icons as they were"
+        );
+    }
 }
 
 /// The title looks up the icon class `name`, as it does for each icon it shows; it may end in any number or in none.
 pub(super) fn icon_looked_up(name: &[u8]) {
     let mut census = census();
     let lookup = census.looked_up(name);
-    let why = match lookup {
-        Lookup::FirstOfAnIcon(number) => census.why(number),
-        Lookup::FirstWithoutNumber | Lookup::SeenBefore => None,
+    let (why, looks) = match lookup {
+        Lookup::FirstOfAnIcon(number) => (census.why(number), census.left_by(number).to_vec()),
+        Lookup::FirstWithoutNumber | Lookup::SeenBefore => (None, Vec::new()),
     };
     drop(census);
     match lookup {
@@ -315,6 +361,12 @@ pub(super) fn icon_looked_up(name: &[u8]) {
                     number,
                     ?why,
                     "prompts: icon shown that keeps its gamepad picture"
+                );
+            } else if !looks.is_empty() {
+                tracing::info!(
+                    number,
+                    left_by = ?looks,
+                    "prompts: icon shown that some key looks leave as it was"
                 );
             }
         }
@@ -348,6 +400,7 @@ pub fn log_totals() {
     let (above, without_number) = (census.lookups_above, census.lookups_without_number);
     let missing_letters = census.missing_letters.len();
     let keep = census.shown_and_kept();
+    let left = format!("{:?}", census.shown_and_left());
     let never_shown: BTreeSet<u32> = census.icons.keys().copied().collect();
     let never_shown = &never_shown - &census.shown;
     drop(census);
@@ -356,6 +409,7 @@ pub fn log_totals() {
         icons,
         shown,
         keep_gamepad_picture = ?keep,
+        left_in_looks = %left,
         lookups_above_63 = above,
         lookups_without_number = without_number,
         missing_letters,
@@ -373,8 +427,9 @@ mod tests {
     use super::super::fixtures::{
         FIRST_SPRITE, PLACE_OBJECT_3, Parts, SHOW_FRAME, known_icons, mask, parts, place, tag,
     };
-    use super::super::{font::Fonts, read_icons};
-    use super::{Census, Icon, Lookup, Why, census, icons, left, movie_read};
+    use super::super::playstation::tests::title_like;
+    use super::super::{Style, font::Fonts, read_icons};
+    use super::{Census, Icon, Lookup, Why, census, icons, left, look_drawn, movie_read};
 
     fn class(number: &str) -> Vec<u8> {
         format!("platform_xbsx.input_icons.Main_Button_{number}").into_bytes()
@@ -523,12 +578,8 @@ mod tests {
         assert_eq!(census.looked_up(&class("")), Lookup::FirstWithoutNumber);
         assert_eq!(census.looked_up(&class("Wide")), Lookup::SeenBefore);
 
-        // 30 is drawn anew until a look leaves it.
         let kept = |census: &Census| -> Vec<u32> { census.shown_and_kept().into_keys().collect() };
         assert_eq!(kept(&census), [4, 43, 63, 64]);
-        census.left.insert(30);
-        assert_eq!(kept(&census), [4, 30, 43, 63, 64]);
-        assert_eq!(census.why(30), Some(Why::LeftInSomeLook));
         // Twice 64, and twice a class without a number.
         assert_eq!(census.lookups_above, 2);
         assert_eq!(census.lookups_without_number, 2);
@@ -562,6 +613,70 @@ mod tests {
         let never = what_keeps_a_picture().len() - 2;
         assert_eq!(left.len(), all - never - 2);
         assert!(left.contains(&32) && !left.contains(&4));
+    }
+
+    #[test]
+    fn an_icon_that_one_key_look_leaves_is_told_apart_from_one_that_none_draws() {
+        let mut census = Census::new();
+        census.icons = icons(&parts(&known_icons()).movie()).unwrap().0;
+        for number in [17, 30, 35, 39] {
+            census.looked_up(&class(&number.to_string()));
+        }
+        // The second movie of a look counts with the first.
+        census.look_drawn(Style::KeyCaps, &BTreeSet::from([39]));
+        census.look_drawn(Style::KeyCaps, &BTreeSet::from([39]));
+        census.look_drawn(Style::MenuKeys, &BTreeSet::from([35, 37, 39]));
+
+        assert_eq!(census.why(35), None);
+        assert_eq!(census.left_by(35), [Style::MenuKeys]);
+        assert_eq!(census.why(39), Some(Why::LeftByEveryKeyLook));
+        assert_eq!(census.left_by(39), []);
+        assert!(census.why(17).is_none() && census.left_by(17).is_empty());
+        // 37 was left too, and never shown.
+        assert_eq!(
+            format!(
+                "{:?} {:?}",
+                census.shown_and_kept(),
+                census.shown_and_left()
+            ),
+            "{39: LeftByEveryKeyLook} {35: [MenuKeys]}"
+        );
+    }
+
+    #[test]
+    fn a_key_look_that_leaves_an_icon_is_counted_and_a_pads_look_is_not() {
+        let fonts = Fonts::open();
+        let movie = title_like();
+        // The pads' looks leave the sticks at least; the keys on foot draw every icon.
+        for (style, leaves) in [
+            (Style::PlayStation, true),
+            (Style::Nintendo, true),
+            (Style::KeyCaps, false),
+        ] {
+            let redrawn = style.redraw(&movie, &|c| fonts.glyph(c)).unwrap();
+            assert_eq!(left(&movie, &redrawn).contains(&17), leaves, "{style:?}");
+            look_drawn(style, &movie, &redrawn);
+        }
+        // A look for the menus that has no key for icon 35.
+        let but_35: Vec<_> = known_icons()
+            .into_iter()
+            .filter(|&(number, _)| number != 35)
+            .map(|(_, shapes)| gfx::shape(shapes[0], [0xFF; 4], &[]).unwrap())
+            .collect();
+        let menu = Movie::parse(&movie)
+            .unwrap()
+            .replace_shapes(&but_35)
+            .unwrap();
+        look_drawn(Style::MenuKeys, &movie, &menu);
+
+        // The count is the process's, so only what no other test can undo.
+        let census = census();
+        let pads = [Style::PlayStation, Style::Nintendo];
+        assert!(!census.looks.iter().any(|look| pads.contains(look)));
+        let mut left = census.left.values().flatten();
+        assert!(!left.any(|look| pads.contains(look)));
+        assert!(census.looks.contains(&Style::KeyCaps));
+        assert!(census.left[&35].contains(&Style::MenuKeys));
     }
 
     #[test]
