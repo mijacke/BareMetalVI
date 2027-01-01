@@ -80,7 +80,9 @@ impl MouseLook {
         }
     }
 
-    /// A finger on a trackpad or a smooth mouse moved by `dy`, in many small events: a notch for each [`SWIPE`].
+    /// A finger on a trackpad or a smooth mouse moved by `dy`, in many small events: a notch for each [`SWIPE`]. Only
+    /// if none waits, as a fast swipe has more of them than the title has reads, and the wheel is to stop with the
+    /// finger.
     pub(super) fn swipe(&mut self, dy: f64) {
         if !dy.is_finite() {
             return;
@@ -90,7 +92,9 @@ impl MouseLook {
         }
         self.swipe += dy;
         if self.swipe.abs() >= SWIPE {
-            self.scroll(self.swipe);
+            if self.wheel.is_empty() {
+                self.scroll(self.swipe);
+            }
             self.swipe %= SWIPE;
         }
     }
@@ -283,14 +287,33 @@ mod tests {
         assert_eq!(mouse.0.take_counts(), Counts::default());
     }
 
-    #[test]
-    fn a_swipe_is_a_notch_for_its_length_and_not_for_each_event() {
+    /// A swipe of 20 events, 10 ms apart: the notches the title reads while the finger moves, and after it.
+    fn swipe(dy: f64) -> (usize, usize) {
         let mut mouse = Reader::new();
-        for _ in 0..30 {
-            mouse.0.swipe(0.4);
+        let mut notches = [0, 0];
+        for ms in 1..=1_500 {
+            if ms % 10 == 0 && ms <= 200 {
+                mouse.0.swipe(dy);
+            }
+            if ms % 62 == 0 && mouse.sample(0.025).buttons != 0 {
+                notches[usize::from(ms > 200)] += 1;
+            }
         }
-        assert_eq!(mouse.shoulders(), [LEFT_SHOULDER, 0, LEFT_SHOULDER, 0, 0]);
+        (notches[0], notches[1])
+    }
+
+    #[test]
+    fn a_swipe_is_a_notch_for_its_length_and_stops_with_the_finger() {
+        assert_eq!(swipe(0.2), (0, 0));
+        assert_eq!(swipe(0.4), (1, 0));
+        // At most the one that the title has not read yet comes after the finger.
+        assert_eq!(swipe(0.5), (1, 1));
+        for dy in [2.0, 6.0, -6.0, 60.0] {
+            assert_eq!(swipe(dy), (2, 1), "{dy}");
+        }
         // Back again the way starts anew.
+        let mut mouse = Reader::new();
+        mouse.0.swipe(3.0);
         mouse.0.swipe(-4.0);
         assert_eq!(mouse.shoulders(), [0]);
         mouse.0.swipe(-1.0);

@@ -386,6 +386,13 @@ fn each_notch_of_the_wheel_is_a_press_also_with_shift_held() {
             assert_eq!(frames(1), [LEFT_STICK]);
             add_live_mouse_wheel(-1.0, 0.0, false);
             assert_eq!(frames(2), [LEFT_STICK | DOWN_NOTCH, LEFT_STICK]);
+            set_live_key(SHIFT, false);
+            assert_eq!(frames(1), [0]);
+            // A fast swipe on a trackpad, over before the title reads, is one.
+            for _ in 0..20 {
+                add_live_mouse_swipe(0.0, 6.0, false);
+            }
+            assert_eq!(frames(4), [UP_NOTCH, 0, 0, 0]);
         },
     );
 }
