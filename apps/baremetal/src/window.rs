@@ -391,20 +391,40 @@ fn virtual_key(code: u16) -> Option<u8> {
 }
 
 /// `NSEventModifierFlags` of a key event.
+const SHIFT: usize = 1 << 17;
+const CONTROL: usize = 1 << 18;
 const OPTION: usize = 1 << 19;
 const COMMAND: usize = 1 << 20;
 
-/// Maps a macOS Carbon modifier key code (`kVK_*`) to its Windows virtual key
-/// and corresponding `NSEventModifierFlags` bit.
-fn modifier_key(code: u16) -> Option<(u8, usize)> {
-    match code {
-        0x38 => Some((0xA0, 1 << 17)), // Left Shift
-        0x3C => Some((0xA1, 1 << 17)), // Right Shift
-        0x3B => Some((0xA2, 1 << 18)), // Left Control
-        0x3E => Some((0xA3, 1 << 18)), // Right Control
-        0x3A => Some((0xA4, 1 << 19)), // Left Option -> Left Alt
-        0x3D => Some((0xA5, 1 << 19)), // Right Option -> Right Alt
-        _ => None,
+/// The modifier keys: macOS Carbon key code (`kVK_*`), Windows virtual key, the key's own flag
+/// (`NX_DEVICE...KEYMASK` in `IOLLEvent.h`), and the flag it shares with its twin on the other side.
+const MODIFIERS: [(u16, u8, usize, usize); 6] = [
+    (0x38, 0xA0, 0x2, SHIFT),      // Left Shift
+    (0x3C, 0xA1, 0x4, SHIFT),      // Right Shift
+    (0x3B, 0xA2, 0x1, CONTROL),    // Left Control
+    (0x3E, 0xA3, 0x2000, CONTROL), // Right Control
+    (0x3A, 0xA4, 0x20, OPTION),    // Left Option -> Left Alt
+    (0x3D, 0xA5, 0x40, OPTION),    // Right Option -> Right Alt
+];
+
+/// Takes the modifier keys that are down from `flags`, of the flags-changed event of key `code`.
+fn set_modifiers(code: u16, flags: usize) {
+    use baremetal_hle::modules::gameinput as input;
+    for (key, vk, own, shared) in MODIFIERS {
+        let sides = MODIFIERS.iter().filter(|m| m.3 == shared).fold(0, |all, m| all | m.2);
+        let down = if flags & shared == 0 {
+            false
+        } else if flags & sides != 0 {
+            flags & own != 0
+        } else if key == code {
+            // An event that a program made may not say which side it means.
+            true
+        } else {
+            continue;
+        };
+        if down != input::is_live_key_down(vk) {
+            input::set_live_key(vk, down);
+        }
     }
 }
 
@@ -442,9 +462,7 @@ unsafe fn key_event(
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
     if kind == 12 {
         // NSEventTypeFlagsChanged: modifier key pressed or released.
-        if let Some((vk, mask)) = modifier_key(code) {
-            input::set_live_key(vk, flags & mask != 0);
-        }
+        set_modifiers(code, flags);
         return false;
     }
     let down = kind == 10;
@@ -452,6 +470,10 @@ unsafe fn key_event(
     let first = down && !unsafe { msg_send![event, isARepeat] };
     if flags & COMMAND != 0 {
         if !down {
+            // A shortcut is not the title's, but a key let go is up.
+            if let Some(vk) = virtual_key(code) {
+                input::set_live_key(vk, false);
+            }
             return false;
         }
         if code == 48 {
@@ -501,6 +523,15 @@ unsafe fn key_event(
         input::set_live_key(vk, down);
     }
     true
+}
+
+/// Whether AppKit may have taken key-ups while it handled `event`: a click outside the picture opens a menu or
+/// drags the window in a loop of AppKit's own, which our loop does not see.
+unsafe fn may_hide_key_ups(window: &AnyObject, event: *mut AnyObject) -> bool {
+    // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
+    let kind: usize = unsafe { msg_send![event, type] };
+    // SAFETY: a mouse-down event.
+    matches!(kind, 1 | 3 | 25) && !unsafe { in_content(window, event) }
 }
 
 /// Whether the window holds the cursor: hidden, parted from the mouse, which then only
@@ -1201,6 +1232,9 @@ unsafe fn event_loop(
                             || mouse_event(window, event)))
                 {
                     let _: () = msg_send![app, sendEvent: event];
+                    if may_hide_key_ups(window, event) {
+                        baremetal_hle::modules::gameinput::release_live_keys();
+                    }
                 }
                 let now = Instant::now();
                 if let Some(remember) = frame_preference.change(now, None) {
@@ -1522,7 +1556,7 @@ mod tests {
         assert_eq!(virtual_key(18), Some(b'1'));
         assert_eq!(virtual_key(122), Some(0x70)); // F1
         assert_eq!(virtual_key(117), Some(0x2E)); // Forward Delete
-        assert_eq!(modifier_key(0x38), Some((0xA0, 1 << 17)));
+        assert_eq!(MODIFIERS[0], (0x38, 0xA0, 0x2, 1 << 17));
     }
 
     /// Exercises `key_event` with real AppKit `NSEvent` objects: key-down,
@@ -1627,6 +1661,8 @@ mod tests {
 
     const DOWN: Key = Key { kind: 10, code: 0, flags: 0, typed: "", repeat: false };
     const UP: Key = Key { kind: 11, ..DOWN };
+    /// A modifier key went down or up; `flags` are those after it.
+    const CHANGED: Key = Key { kind: 12, ..DOWN };
 
     /// The window's keys without a window: whether it holds the mouse is `CAPTURED`, as in a run.
     struct Keys {
@@ -1747,6 +1783,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_side_of_a_modifier_goes_down_and_up_by_itself() {
+        // Left and right: key code, virtual key and own flag; then the flag they share.
+        for (left, right, shared) in [
+            ((0x38, 0xA0, 0x2), (0x3C, 0xA1, 0x4), SHIFT),
+            ((0x3B, 0xA2, 0x1), (0x3E, 0xA3, 0x2000), CONTROL),
+            ((0x3A, 0xA4, 0x20), (0x3D, 0xA5, 0x40), OPTION),
+        ] {
+            for (one, other) in [(left, right), (right, left)] {
+                let keys = Keys::new(true, false);
+                let change = |code, flags| assert!(!keys.send(Key { code, flags, ..CHANGED }));
+                change(one.0, shared | one.2);
+                assert_eq!(keys.down(), [one.1]);
+                change(other.0, shared | one.2 | other.2);
+                assert_eq!(keys.down(), [left.1, right.1]);
+                change(one.0, shared | other.2);
+                assert_eq!(keys.down(), [other.1]);
+                change(other.0, 0);
+                assert!(keys.down().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn modifiers_of_an_event_that_does_not_say_which_side() {
+        let keys = Keys::new(true, false);
+        keys.send(Key { code: 0x38, flags: SHIFT, ..CHANGED });
+        keys.send(Key { code: 0x3C, flags: SHIFT, ..CHANGED });
+        assert_eq!(keys.down(), [0xA0, 0xA1]);
+        // Another modifier does not move them.
+        keys.send(Key { code: 0x3B, flags: SHIFT | CONTROL | 0x1, ..CHANGED });
+        assert_eq!(keys.down(), [0xA0, 0xA1, 0xA2]);
+        keys.send(Key { code: 0x38, flags: CONTROL | 0x1, ..CHANGED });
+        assert_eq!(keys.down(), [0xA2]);
+    }
+
+    #[test]
+    fn a_key_let_go_while_command_is_down_is_up() {
+        let keys = Keys::new(true, true);
+        assert!(keys.send(Key { code: 13, typed: "w", ..DOWN }));
+        assert_eq!(keys.down(), [b'W']);
+        keys.send(Key { code: 0x37, flags: COMMAND | 0x8, ..CHANGED });
+        assert_eq!(keys.down(), [b'W']);
+        // AppKit gets it, as the rest of a shortcut.
+        assert!(!keys.send(Key { code: 13, typed: "w", flags: COMMAND | 0x8, ..UP }));
+        assert!(keys.down().is_empty());
+        // A key that goes down with Cmd is not the title's.
+        assert!(!keys.send(Key { code: 13, typed: "w", flags: COMMAND | 0x8, ..DOWN }));
+        assert!(keys.down().is_empty() && keys.holds_mouse());
+    }
+
     const CMD_Q: Key = Key { code: 12, typed: "q", flags: COMMAND | 0x8, ..DOWN };
 
     #[test]
@@ -1782,6 +1869,37 @@ mod tests {
         assert!(keys.holds_mouse());
         assert!(keys.send(Key { code: 0, ..CMD_Q }));
         assert!(!keys.holds_mouse());
+    }
+
+    #[test]
+    fn a_click_outside_the_picture_may_hide_key_ups() {
+        autoreleasepool(|_| {
+            let click = |kind: usize| -> *mut AnyObject {
+                // SAFETY: documented AppKit factory for synthetic mouse NSEvents.
+                unsafe {
+                    msg_send![
+                        class!(NSEvent),
+                        mouseEventWithType: kind,
+                        location: NSPoint::new(5.0, 5.0),
+                        modifierFlags: 0usize,
+                        timestamp: 0.0f64,
+                        windowNumber: 0isize,
+                        context: std::ptr::null_mut::<AnyObject>(),
+                        eventNumber: 0isize,
+                        clickCount: 1isize,
+                        pressure: 1.0f32
+                    ]
+                }
+            };
+            // SAFETY: the events have no window, as a click in the menu bar, so the stand-in is only compared.
+            unsafe {
+                let window: Retained<AnyObject> = msg_send![class!(NSObject), new];
+                assert!(may_hide_key_ups(&window, click(1)));
+                assert!(may_hide_key_ups(&window, click(3)));
+                assert!(!may_hide_key_ups(&window, click(2)));
+                assert!(!may_hide_key_ups(&window, click(5)));
+            }
+        });
     }
 
     /// Sets a button of a software gamepad (`controllerWithExtendedGamepad`).
