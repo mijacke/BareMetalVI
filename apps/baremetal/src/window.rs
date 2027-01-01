@@ -337,7 +337,7 @@ fn virtual_key(code: u16) -> Option<u8> {
         21 => b'4',
         22 => b'6',
         23 => b'5',
-        24 => 0xBB, // =
+        24 | 81 => 0xBB, // =, keypad =
         25 => b'9',
         26 => b'7',
         27 => 0xBD, // -
@@ -365,6 +365,21 @@ fn virtual_key(code: u16) -> Option<u8> {
         49 => 0x20, // Space
         51 => 0x08, // Delete (Backspace)
         53 => 0x1B, // Escape
+        65 => 0x6E, // keypad .
+        67 => 0x6A, // keypad *
+        69 => 0x6B, // keypad +
+        75 => 0x6F, // keypad /
+        78 => 0x6D, // keypad -
+        82 => 0x60, // keypad 0
+        83 => 0x61,
+        84 => 0x62,
+        85 => 0x63,
+        86 => 0x64,
+        87 => 0x65,
+        88 => 0x66,
+        89 => 0x67,
+        91 => 0x68,
+        92 => 0x69, // keypad 9
         96 => 0x74, // F5
         97 => 0x75, // F6
         98 => 0x76, // F7
@@ -374,6 +389,7 @@ fn virtual_key(code: u16) -> Option<u8> {
         103 => 0x7A, // F11
         109 => 0x79, // F10
         111 => 0x7B, // F12
+        114 => 0x2D, // Help, where a PC keyboard has Insert
         115 => 0x24, // Home
         116 => 0x21, // Page Up
         117 => 0x2E, // Forward Delete
@@ -428,6 +444,29 @@ fn set_modifiers(code: u16, flags: usize) {
     }
 }
 
+const CAPS_LOCK: u8 = 0x14;
+
+/// How long a change of Caps Lock holds its key down. macOS sends one event when the lock goes on and one
+/// when it goes off, not a press and a release (a guess from how other programs take it), so each is a tap.
+const CAPS_LOCK_TAP: Duration = Duration::from_millis(120);
+
+/// When the Caps Lock tap under way ends.
+static CAPS_LOCK_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn tap_caps_lock(now: Instant) {
+    baremetal_hle::modules::gameinput::set_live_key(CAPS_LOCK, true);
+    *CAPS_LOCK_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + CAPS_LOCK_TAP);
+}
+
+/// Ends the Caps Lock tap when its time is over. Called at each turn of the window loop.
+fn end_caps_lock_tap(now: Instant) {
+    let mut until = CAPS_LOCK_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if until.is_some_and(|until| now >= until) {
+        *until = None;
+        baremetal_hle::modules::gameinput::set_live_key(CAPS_LOCK, false);
+    }
+}
+
 /// Whether Cmd with this key is Quit. A menu's shortcut goes by the character, unlike the title's keys.
 unsafe fn is_quit(event: *mut AnyObject) -> bool {
     // SAFETY: plain getters of a key event.
@@ -463,6 +502,9 @@ unsafe fn key_event(
     if kind == 12 {
         // NSEventTypeFlagsChanged: modifier key pressed or released.
         set_modifiers(code, flags);
+        if code == 57 {
+            tap_caps_lock(Instant::now());
+        }
         return false;
     }
     let down = kind == 10;
@@ -1237,6 +1279,7 @@ unsafe fn event_loop(
                     }
                 }
                 let now = Instant::now();
+                end_caps_lock_tap(now);
                 if let Some(remember) = frame_preference.change(now, None) {
                     set_frame_autosave(window, remember);
                 }
@@ -1869,6 +1912,70 @@ mod tests {
         assert!(keys.holds_mouse());
         assert!(keys.send(Key { code: 0, ..CMD_Q }));
         assert!(!keys.holds_mouse());
+    }
+
+    #[test]
+    fn the_keypad_reaches_the_title() {
+        let keys = Keys::new(true, false);
+        let digits = [82, 83, 84, 85, 86, 87, 88, 89, 91, 92].into_iter().zip(0x60..);
+        let signs = [(65, 0x6E), (67, 0x6A), (69, 0x6B), (75, 0x6F), (78, 0x6D), (76, 0x0D), (81, 0xBB)];
+        for (code, vk) in digits.chain(signs) {
+            // NSEventModifierFlagNumericPad comes with them.
+            assert!(keys.send(Key { code, flags: 1 << 21, ..DOWN }));
+            assert_eq!(keys.down(), [vk], "key {code}");
+            assert!(keys.send(Key { code, flags: 1 << 21, ..UP }));
+            assert!(keys.down().is_empty(), "key {code}");
+        }
+        assert_eq!(virtual_key(114), Some(0x2D)); // Insert
+    }
+
+    #[test]
+    fn each_change_of_caps_lock_is_a_short_press() {
+        let keys = Keys::new(true, true);
+        // On, then off: one event each.
+        for flags in [1 << 16, 0] {
+            assert!(!keys.send(Key { code: 57, flags, ..CHANGED }));
+            let now = Instant::now();
+            assert_eq!(keys.down(), [CAPS_LOCK]);
+            end_caps_lock_tap(now);
+            assert_eq!(keys.down(), [CAPS_LOCK]);
+            end_caps_lock_tap(now + CAPS_LOCK_TAP);
+            assert!(keys.down().is_empty());
+        }
+        assert!(keys.holds_mouse());
+    }
+
+    /// The keys from 1 to 8 are weapon slots: by place, with and without Shift, whatever the layout types there.
+    #[test]
+    fn the_number_row_goes_by_place() {
+        let keys = Keys::new(true, false);
+        let row = [18, 19, 20, 21, 23, 22, 26, 28].into_iter().zip(b'1'..);
+        for ((code, vk), typed) in row.zip(["&", "@", "\"", "'", "(", "-", "+", "_"]) {
+            for typed in [typed, "1", "x", ""] {
+                for flags in [0, SHIFT | 0x2, SHIFT | 0x4, 1 << 16] {
+                    assert!(keys.send(Key { code, flags, typed, ..DOWN }));
+                    assert_eq!(keys.down(), [vk], "key {code} typing {typed:?}");
+                    assert!(keys.send(Key { code, flags, typed, ..UP }));
+                    assert!(keys.down().is_empty());
+                }
+            }
+        }
+        assert_eq!([25, 29, 24, 27].map(virtual_key), [b'9', b'0', 0xBB, 0xBD].map(Some));
+    }
+
+    /// A letter is the key at that letter's place on a US keyboard.
+    #[test]
+    fn letters_go_by_place() {
+        let places = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6];
+        let keys = Keys::new(true, false);
+        for (code, vk) in places.into_iter().zip(b'A'..=b'Z') {
+            // What a layout with Y and Z swapped types, and one with Q and A.
+            for typed in ["y", "z", "q", "a"] {
+                assert!(keys.send(Key { code, typed, ..DOWN }));
+                assert_eq!(keys.down(), [vk], "key {code} typing {typed:?}");
+                assert!(keys.send(Key { code, typed, ..UP }));
+            }
+        }
     }
 
     #[test]
