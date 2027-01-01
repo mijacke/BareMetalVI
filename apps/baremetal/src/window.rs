@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
 #[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static NSMenuDidEndTrackingNotification: &'static NSString;
+}
 
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
@@ -43,14 +45,15 @@ unsafe impl objc2::encode::RefEncode for CGEvent {
 unsafe extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGEventGetDoubleValueField(event: *const CGEvent, field: u32) -> f64;
+    fn CGEventSourceKeyState(source: i32, key: u16) -> bool;
 }
 
 use anyhow::{Context, Result};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{class, msg_send};
+use objc2::runtime::{AnyObject, Bool, NSObject, ProtocolObject};
+use objc2::{ClassType, class, msg_send};
 use objc2_foundation::{
-    NSActivityOptions, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSActivityOptions, NSNotificationCenter, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
 };
 
 /// Content size in points.
@@ -653,13 +656,61 @@ unsafe fn key_event(
     true
 }
 
-/// Whether AppKit may have taken key-ups while it handled `event`: a click outside the picture opens a menu or
-/// drags the window in a loop of AppKit's own, which our loop does not see.
-unsafe fn may_hide_key_ups(window: &AnyObject, event: *mut AnyObject) -> bool {
-    // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
-    let kind: usize = unsafe { msg_send![event, type] };
-    // SAFETY: a mouse-down event.
-    matches!(kind, 1 | 3 | 25) && !unsafe { in_content(window, event) }
+/// Lets go of each key that is not held any more. `is_held` takes the key's macOS key code.
+fn release_keys_let_go(is_held: impl Fn(u16) -> bool) {
+    use baremetal_hle::modules::gameinput as input;
+    let keys = (0..128).filter_map(|code| Some((code, virtual_key(code)?)));
+    let down: Vec<(u16, u8)> =
+        keys.chain(MODIFIERS.map(|m| (m.0, m.1))).filter(|(_, vk)| input::is_live_key_down(*vk)).collect();
+    // Two keys can be one to the title, as Return and the keypad's Enter.
+    let held: Vec<u8> = down.iter().filter(|(code, _)| is_held(*code)).map(|(_, vk)| *vk).collect();
+    for (_, vk) in down {
+        if !held.contains(&vk) {
+            input::set_live_key(vk, false);
+        }
+    }
+}
+
+/// Whether the key is down in this login session, whoever got its events.
+fn key_is_held(code: u16) -> bool {
+    const COMBINED_SESSION_STATE: i32 = 0;
+    // SAFETY: a plain query by value.
+    unsafe { CGEventSourceKeyState(COMBINED_SESSION_STATE, code) }
+}
+
+objc2::define_class!(
+    // SAFETY: NSObject asks nothing of its subclasses, and this one has no state and no `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "BareMetalMenuWatch"]
+    struct MenuWatch;
+
+    impl MenuWatch {
+        // SAFETY: the signature that the notification centre calls.
+        #[unsafe(method(menuClosed:))]
+        fn menu_closed(&self, _notification: &AnyObject) {
+            release_keys_let_go(key_is_held);
+        }
+    }
+);
+
+/// Watches for a menu that closes, as long as the result lives. An open menu runs a loop of AppKit's own, which
+/// takes the key-ups, while the window stays the key window. When it ends, each key goes by what the keyboard
+/// says: one let go in the menu comes up, and one still held stays down. Letting every key go instead, here or
+/// when the menu opens, would lose those: only the key pressed last repeats.
+fn watch_menus() -> Retained<MenuWatch> {
+    // SAFETY: `new` of our own class; the centre drops the observer by itself when it is gone.
+    unsafe {
+        let watch: Retained<MenuWatch> = msg_send![MenuWatch::class(), new];
+        let center = NSNotificationCenter::defaultCenter();
+        let _: () = msg_send![
+            &*center,
+            addObserver: &*watch,
+            selector: objc2::sel!(menuClosed:),
+            name: NSMenuDidEndTrackingNotification,
+            object: std::ptr::null::<AnyObject>()
+        ];
+        watch
+    }
 }
 
 /// Whether the window holds the cursor: hidden, parted from the mouse, which then only
@@ -1338,6 +1389,7 @@ unsafe fn event_loop(
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     let mut place = (false, std::ptr::null_mut());
     let controls = baremetal_hle::modules::gameinput::controls_file().is_some();
+    let _menus = watch_menus();
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -1360,9 +1412,6 @@ unsafe fn event_loop(
                             || mouse_event(window, event)))
                 {
                     let _: () = msg_send![app, sendEvent: event];
-                    if may_hide_key_ups(window, event) {
-                        baremetal_hle::modules::gameinput::release_live_keys();
-                    }
                 }
                 let now = Instant::now();
                 end_caps_lock_tap(now);
@@ -2100,35 +2149,44 @@ mod tests {
         assert_eq!(log.run, KeyWaits { events: 3, oldest_ms: 41.0, late: 1 });
     }
 
+    /// Posts what AppKit posts when a menu closes. Keypad 5 is a key that nobody holds while the tests run.
     #[test]
-    fn a_click_outside_the_picture_may_hide_key_ups() {
-        autoreleasepool(|_| {
-            let click = |kind: usize| -> *mut AnyObject {
-                // SAFETY: documented AppKit factory for synthetic mouse NSEvents.
-                unsafe {
-                    msg_send![
-                        class!(NSEvent),
-                        mouseEventWithType: kind,
-                        location: NSPoint::new(5.0, 5.0),
-                        modifierFlags: 0usize,
-                        timestamp: 0.0f64,
-                        windowNumber: 0isize,
-                        context: std::ptr::null_mut::<AnyObject>(),
-                        eventNumber: 0isize,
-                        clickCount: 1isize,
-                        pressure: 1.0f32
-                    ]
-                }
-            };
-            // SAFETY: the events have no window, as a click in the menu bar, so the stand-in is only compared.
+    fn a_key_let_go_in_a_menu_is_up_when_it_closes() {
+        let close_menu = || autoreleasepool(|_| {
+            // SAFETY: a notification without an object; the observers run on this thread.
             unsafe {
-                let window: Retained<AnyObject> = msg_send![class!(NSObject), new];
-                assert!(may_hide_key_ups(&window, click(1)));
-                assert!(may_hide_key_ups(&window, click(3)));
-                assert!(!may_hide_key_ups(&window, click(2)));
-                assert!(!may_hide_key_ups(&window, click(5)));
+                let none = std::ptr::null::<AnyObject>();
+                let center = NSNotificationCenter::defaultCenter();
+                let _: () = msg_send![&*center, postNotificationName: NSMenuDidEndTrackingNotification, object: none];
             }
         });
+        let keys = Keys::new(true, false);
+        let menus = watch_menus();
+        keys.send(Key { code: 87, ..DOWN });
+        assert_eq!(keys.down(), [0x65]);
+        close_menu();
+        assert!(keys.down().is_empty());
+        // The watch ends with the loop.
+        drop(menus);
+        keys.send(Key { code: 87, ..DOWN });
+        close_menu();
+        assert_eq!(keys.down(), [0x65]);
+    }
+
+    #[test]
+    fn keys_still_held_stay_down_when_a_menu_closes() {
+        let keys = Keys::new(true, false);
+        for code in [13, 2, 36] {
+            keys.send(Key { code, ..DOWN });
+        }
+        keys.send(Key { code: 0x38, flags: SHIFT | 0x2, ..CHANGED });
+        keys.send(Key { code: 0x3E, flags: SHIFT | 0x2 | CONTROL | 0x2000, ..CHANGED });
+        assert_eq!(keys.down(), [0x0D, b'D', b'W', 0xA0, 0xA3]);
+        // W, left Shift and the keypad's Enter are held; D, right Control and Return are not.
+        release_keys_let_go(|code| [13, 0x38, 76].contains(&code));
+        assert_eq!(keys.down(), [0x0D, b'W', 0xA0]);
+        release_keys_let_go(|_| false);
+        assert!(keys.down().is_empty());
     }
 
     /// Sets a button of a software gamepad (`controllerWithExtendedGamepad`).
