@@ -24,7 +24,10 @@ https://github.com/sahib453/WinMac
     crates/baremetal-game/src/prompts/font.rs (its interface; the Core Text reader is new)
     crates/baremetal-hle/src/modules/gameinput_bind.rs, controls-pc.txt
     crates/baremetal-hle/src/modules/gameinput_play.rs, gameinput_camera.rs
-    apps/baremetal/src/title_controls.rs (the reads of the title's state)
+    crates/baremetal-hle/src/modules/gameinput_bound.rs, gameinput_labels.rs
+    crates/baremetal-hle/src/modules/gameinput_ramp.rs (ramp_steer, from WinMac's gameinput.rs)
+    apps/baremetal/src/title_controls.rs (the reads of the title's state), title_look.rs
+    apps/baremetal/src/title_state.rs (its seat hold straight from WinMac, commit c8ce7540, January 2027)
     apps/baremetal/src/button_hints.rs (the method and two image offsets)
 
 WinMac's notice adds this term under section 7 b) of the GPL, version 3: whoever passes on any of that code, in
@@ -37,7 +40,8 @@ WinMac's notice says that it took some files over from other GPL-3.0-or-later pr
 work, and that the copyright of their authors is kept. Two of those files were ported here:
 
     crates/winmac-game/src/prompts/font.rs: crates/baremetal-game/src/prompts/font.rs
-    crates/winmac-hle/src/modules/title_controls.rs: apps/baremetal/src/title_controls.rs
+    crates/winmac-hle/src/modules/title_controls.rs: apps/baremetal/src/title_controls.rs, title_state.rs,
+        title_look.rs
 
 A third, crates/winmac-loader/src/callhook.rs, belongs to the same feature in WinMac. It is not used here: this
 project reaches the title through its lifted calls.
