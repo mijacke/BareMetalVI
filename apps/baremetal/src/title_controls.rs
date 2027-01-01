@@ -1068,6 +1068,28 @@ mod tests {
         }
     }
 
+    /// F tapped at the wheel and then the map opened, for however long: he is on foot as it closes, and W is no trigger.
+    #[test]
+    fn getting_out_with_f_and_the_map_opened_then_ends_the_seat_at_once() {
+        let out = car().with(|m| m.driver(0xffff_ffff));
+        for open_s in [1, 4, 6, 20] {
+            let mut watch = Watch::default();
+            let mut look = |made: &Made, last_map: u64, f: bool, now: u64| {
+                let read = |at: u64, out: &mut [u8]| made.read(at, out);
+                look_at(&mut watch, IMAGE, &read, last_map, f, now)
+            };
+            assert_eq!(look(&car(), 0, false, START), AT_THE_WHEEL);
+            assert_eq!(look(&car(), 0, true, START + 8_000), AT_THE_WHEEL);
+            let closed = START + open_s * 1_000_000;
+            for now in (START + 100_000..=closed).step_by(100_000) {
+                assert!(look(&out, now, false, now).map);
+            }
+            assert!(look(&out, closed, false, closed + 499_000).map);
+            let state = look(&out, closed, false, closed + 508_000);
+            assert_eq!((state.map, state.driving), (false, false), "{open_s} s");
+        }
+    }
+
     /// Runs the test `name` in a process of its own, with `value` in [`CHILD`].
     fn child(name: &str, value: &str) -> std::process::Output {
         std::process::Command::new(std::env::current_exe().unwrap())

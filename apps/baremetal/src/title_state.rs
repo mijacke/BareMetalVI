@@ -166,8 +166,7 @@ impl OutKey {
             }
         }
         self.down = down;
-        // In a menu the time stands still for him who is getting out.
-        if down && self.out || seated.is_none() && self.getting_out(now) {
+        if down && self.out {
             self.asked = Some(now);
         }
     }
@@ -195,6 +194,10 @@ impl SeatHold {
     fn update(&mut self, read: Option<Seat>, now: u64) -> Option<bool> {
         let Some(read) = read else {
             (self.missed, self.no_vehicle) = (None, None);
+            // In a menu and on the map the time stands still for him who is getting out.
+            if self.out_key.getting_out(now) {
+                self.out_key.asked = Some(now);
+            }
             return None;
         };
         match read {
@@ -586,13 +589,16 @@ mod tests {
 
     #[test]
     fn a_pause_while_getting_out_does_not_bring_the_seat_back() {
-        let mut watch = asks_out();
-        for now in (2_000_000..60_000_000).step_by(1_000_000) {
-            watch.out_key(false, false, now);
-            assert_eq!(watch.seat(None, now), None);
+        // In a menu, and on the map, which is play.
+        for in_play in [false, true] {
+            let mut watch = asks_out();
+            for now in (2_000_000..60_000_000).step_by(1_000_000) {
+                watch.out_key(false, in_play, now);
+                assert_eq!(watch.seat(None, now), None);
+            }
+            watch.out_key(false, true, 60_000_000);
+            assert_eq!(watch.seat(ON_FOOT, 60_000_000), None, "{in_play}");
         }
-        watch.out_key(false, true, 60_000_000);
-        assert_eq!(watch.seat(ON_FOOT, 60_000_000), None);
     }
 
     #[test]
