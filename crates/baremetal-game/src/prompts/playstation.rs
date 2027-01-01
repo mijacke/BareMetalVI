@@ -803,20 +803,13 @@ pub(super) fn redraw_as(
         .iter()
         .filter_map(|(number, shapes)| {
             let redraw = redraw(controls(*number)?)?;
-            // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| {
-                shape
-                    .and_then(|&shape| look(&movie, shape))
-                    .map(|(_, rgba)| rgba)
-            };
+            // What each redrawn icon becomes, once (the title reads the movie once). Not its colours: they are the
+            // title's, and nothing of the title goes into the log.
             tracing::info!(
                 icon = number,
                 style,
                 ?redraw,
                 shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
                 "prompts: controller icon"
             );
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
