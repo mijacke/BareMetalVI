@@ -3,6 +3,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <math.h>
+#import <sys/stat.h>
 #import <sys/xattr.h>
 
 static const char *roundedIconAttribute = "org.baremetalvi.rounded-icon";
@@ -527,7 +528,8 @@ static int pendingSilentMode = -1;
         field.frame = NSMakeRect(0, 0, 260, field.intrinsicContentSize.height);
         alert.accessoryView = field;
     }
-    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    // The View menu asks too, with the settings closed: then it hangs on the game's window.
+    [alert beginSheetModalForWindow:self.window ?: NSApp.mainWindow completionHandler:nil];
     return YES;
 }
 
@@ -727,22 +729,27 @@ static int pendingSilentMode = -1;
     pendingSilentMode = !current;
 }
 
-// "Edit Controls…": opens the controls file (`BAREMETAL_CONTROLS_FILE`) in the Mac's text editor. The game takes
-// up an edit when the file is saved.
-- (void)editControls:(NSMenuItem *)sender {
+// The controls file (`BAREMETAL_CONTROLS_FILE`) if a plain file is there, or a link to one; nil else.
+static NSURL *controlsFile(void) {
     char path[4096];
-    size_t length = bm_controls_file((unsigned char *)path, sizeof path);
-    if (length == 0) return;
-    NSString *file = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
-    if (file == nil) return;
-    NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+    size_t length = bm_controls_file((unsigned char *)path, sizeof path - 1);
+    if (length == 0) return nil;
+    path[length] = 0;
+    struct stat found;
+    if (stat(path, &found) != 0 || !S_ISREG(found.st_mode)) return nil;
+    return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+}
+
+// "Edit Controls…": opens the controls file in TextEdit. The game takes up an edit when the file is saved. Never in
+// another program: macOS would pick one by the file's name, and for some names that means to run it.
+- (void)editControls:(NSMenuItem *)sender {
+    (void)sender;
+    NSURL *file = controlsFile();
+    if (file == nil || [self refusedWithText:file.path]) return;
     NSURL *editor = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.TextEdit"];
-    if (editor != nil) {
-        [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:file]] withApplicationAtURL:editor
-                                configuration:configuration completionHandler:nil];
-    } else {
-        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:file]];
-    }
+    if (editor == nil) return;
+    [NSWorkspace.sharedWorkspace openURLs:@[file] withApplicationAtURL:editor
+                            configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
 }
 
 // "Buttons on Screen" (`button_hints.rs`): each item's tag is the choice it makes. The pictures change at once.
@@ -757,10 +764,7 @@ static int pendingSilentMode = -1;
         item.state = chosen == (int)item.tag ? NSControlStateValueOn : NSControlStateValueOff;
         return chosen >= 0;
     }
-    if (item.action == @selector(editControls:)) {
-        char path[4096];
-        return bm_controls_file((unsigned char *)path, sizeof path) != 0;
-    }
+    if (item.action == @selector(editControls:)) return controlsFile() != nil;
     return item.action != @selector(toggleSilentMode:) || canChangeSilentMode;
 }
 #endif
