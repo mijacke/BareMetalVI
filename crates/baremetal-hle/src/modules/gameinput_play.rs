@@ -10,7 +10,8 @@
 //! - 1 to 8, top row or keypad: opens the weapon wheel, points at that slot and lets go.
 //! - While Tab holds the wheel open the mouse points the stick, and it stays where you leave it.
 //! - Held, the drag keys give a stick to the mouse (puzzles).
-//! - On the map the mouse pans, the wheel zooms, left click is A, right click A at the cursor, middle click X.
+//! - On the map the mouse pans, the wheel zooms, left click is A, right click A at the cursor, middle click X. Once
+//!   a key has gone down that closes it, the wheel rests for a moment.
 //!
 //! - The mouse turns the camera itself ([`super::camera`], option `mouse_camera`) where the host knows the build.
 //!
@@ -130,6 +131,9 @@ const PAN_RANGE: f32 = 12.0;
 const MAP_CLICK_MOST: u64 = 300_000;
 const MAP_CLICK_SLOP: f32 = 6.0;
 const MAP_CLICK_HOLD: u64 = 120_000;
+/// How long the scroll wheel rests after a key that closes the map, in microseconds. The host takes the map for open
+/// for up to half a second longer than it is, and a notch is a trigger there: on foot it would be a shot.
+const MAP_CLOSING: u64 = 600_000;
 /// A drag's least stick (past the dead zone) and the share of PAN_RANGE each poll pays out.
 const MAP_PAN_LEAST: f32 = 0.25;
 const MAP_PAN_PAY: f32 = 0.35;
@@ -234,6 +238,8 @@ pub(super) struct Play {
     map_click_until: u64,
     /// The drag's travel not yet given to the stick (mouse points), so a drag moves the map steadily.
     map_pan: (f32, f32),
+    /// Until when the scroll wheel rests, as the map may be closing ([`MAP_CLOSING`]).
+    wheel_rests: u64,
     /// Where the mouse has put the flying stick, and when.
     fly: ((f32, f32), u64),
     /// Where the mouse has turned the sticks while `spin` is held; `None` until it moves in this hold.
@@ -349,7 +355,28 @@ impl Play {
         let held = |action: &str| map.held(action, down);
         let value = |action: &str| f32::from(u8::from(map.held(action, down)));
         let axis = |plus: &str, minus: &str| value(plus) - value(minus);
-        let scroll = pad.buttons & (LEFT | RIGHT);
+        // A key that goes back or closes the map counts until it is let go; one still held from opening it does not.
+        let closes = |vk: u8| {
+            vk > MOUSE_MIDDLE + 2
+                && BUTTONS.iter().any(|&(action, bits)| {
+                    bits & (MENU | VIEW | B) != 0
+                        && action != "reload"
+                        && map.keys(action).contains(&vk)
+                })
+        };
+        let resting = now < self.wheel_rests;
+        if title.map
+            && down
+                .iter()
+                .any(|&vk| closes(vk) && (resting || pressed(vk)))
+        {
+            self.wheel_rests = now + MAP_CLOSING;
+        }
+        let scroll = if now < self.wheel_rests {
+            0
+        } else {
+            pad.buttons & (LEFT | RIGHT)
+        };
         pad.buttons &= !(LEFT | RIGHT);
         let mouse_stick = (pad.right_x, pad.right_y);
 
@@ -1072,6 +1099,58 @@ mod tests {
             Bindings::parse(&Bindings::template(super::super::bind::Layout::Pc)).keys("jump"),
             [b'B']
         );
+    }
+
+    /// Drives `play` at 16 reads a second with the wheel turning all the while: the triggers and the d-pad of each
+    /// read.
+    fn notches(
+        play: &mut Play,
+        from: u64,
+        reads: u64,
+        down: &[u8],
+        title: Title,
+    ) -> Vec<(f32, u32)> {
+        let notch = PadState {
+            buttons: LEFT,
+            ..Default::default()
+        };
+        (0..reads)
+            .map(|read| {
+                let now = from + read * 62_500;
+                let (pad, _) = play.apply(notch, down, title, (0.0, 0.0), now);
+                (pad.right_trigger, pad.buttons & (LEFT | RIGHT))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn turns_of_the_wheel_do_not_shoot_as_the_map_closes() {
+        const AT: u64 = 1_000_000;
+        // M, Escape, Backspace and P.
+        for key in [b'M', 0x1B, 0x08, b'P'] {
+            let mut play = pc();
+            assert_eq!(notches(&mut play, AT, 1, &[], MAP), [(1.0, 0)], "it zooms");
+            // The key is down for two reads, and the host takes the map for open for half a second more.
+            let down = notches(&mut play, 2 * AT, 2, &[key], MAP);
+            let after = notches(&mut play, 2 * AT + 125_000, 8, &[], MAP);
+            assert_eq!([down, after].concat(), [(0.0, 0); 10], "{key:#x}");
+            // Then the keys are those on foot: no notch left over changes the weapon at once, and later ones do.
+            let foot = notches(&mut play, 2 * AT + 625_000, 1, &[], FOOT);
+            assert_eq!(foot, [(0.0, 0)], "{key:#x}");
+            assert_eq!(notches(&mut play, 3 * AT, 1, &[], FOOT), [(0.0, LEFT)]);
+        }
+    }
+
+    #[test]
+    fn the_wheel_zooms_again_when_the_map_stays_open() {
+        let mut play = pc();
+        // M opens the map, and is still down when it is there.
+        play.apply(PadState::default(), b"M", FOOT, (0.0, 0.0), 0);
+        assert_eq!(notches(&mut play, 100_000, 2, b"M", MAP), [(1.0, 0); 2]);
+        // Other keys leave the wheel alone; Backspace may only have gone back a step.
+        assert_eq!(notches(&mut play, 300_000, 1, &[0x0D], MAP), [(1.0, 0)]);
+        assert_eq!(notches(&mut play, 1_000_000, 1, &[0x08], MAP), [(0.0, 0)]);
+        assert_eq!(notches(&mut play, 1_700_000, 1, &[], MAP), [(1.0, 0)]);
     }
 
     #[test]
