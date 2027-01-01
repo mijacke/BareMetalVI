@@ -554,6 +554,13 @@ fn log_totals() {
     );
 }
 
+/// How long after the Cmd+Q that let the mouse go the next ones do not quit either, in seconds: Q is tapped in
+/// play, so a slip can be two presses.
+const QUIT_WAIT: f64 = 1.0;
+
+/// Until when Cmd+Q does not quit, in the time of the events: a loop that hangs does not shorten the wait.
+static NO_QUIT_UNTIL: Mutex<f64> = Mutex::new(0.0);
+
 /// Whether Cmd with this key is Quit. A menu's shortcut goes by the character, unlike the title's keys.
 unsafe fn is_quit(event: *mut AnyObject) -> bool {
     // SAFETY: plain getters of a key event.
@@ -615,11 +622,13 @@ unsafe fn key_event(
             // Q is a key of the title and Cmd is next to Space. With the mouse held the first Cmd+Q only lets it
             // go, and a Q that repeats (held before Cmd came, or since) never quits.
             let held = CAPTURED.load(Ordering::Relaxed);
+            let mut no_quit_until = NO_QUIT_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
             if held && first {
                 capture(false);
-                tracing::info!("window: Cmd+Q let the mouse go, the next one quits");
+                *no_quit_until = at + QUIT_WAIT;
+                tracing::info!("window: Cmd+Q let the mouse go, one after {QUIT_WAIT} s quits");
             }
-            return held || !first;
+            return held || !first || at < *no_quit_until;
         }
         return false;
     }
@@ -1855,6 +1864,7 @@ mod tests {
         fn new(controls: bool, holds_mouse: bool) -> Self {
             baremetal_hle::modules::gameinput::release_live_keys();
             CAPTURED.store(holds_mouse, Ordering::Relaxed);
+            *NO_QUIT_UNTIL.lock().unwrap() = 0.0;
             Self { controls, skipped: std::cell::Cell::new(0) }
         }
 
@@ -2025,11 +2035,25 @@ mod tests {
             // Still held down: it must not quit by itself.
             assert!(keys.send(Key { repeat: true, ..CMD_Q }));
             assert!(!keys.send(Key { kind: 11, ..CMD_Q }));
-            assert!(!keys.send(CMD_Q), "the next one is AppKit's");
+            assert!(!keys.send(Key { at: 2.0, ..CMD_Q }), "a later one is AppKit's");
             assert!(keys.down().is_empty());
         }
         // With a free mouse it is AppKit's at once.
         assert!(!Keys::new(true, false).send(CMD_Q));
+    }
+
+    #[test]
+    fn a_second_command_q_quits_only_a_second_after_the_first() {
+        let keys = Keys::new(true, true);
+        let press = |after: f64| keys.send(Key { at: 5000.0 + after, ..CMD_Q });
+        assert!(press(0.0));
+        assert!(!keys.holds_mouse());
+        assert!(press(0.05) && press(0.9), "kept from AppKit");
+        assert!(!press(1.1));
+        // The wait is the mouse's: one that the player let go otherwise quits at once.
+        let keys = Keys::new(true, true);
+        assert!(keys.send(Key { code: 97, at: 5000.0, ..DOWN }));
+        assert!(!keys.send(Key { at: 5000.05, ..CMD_Q }));
     }
 
     #[test]
@@ -2117,17 +2141,16 @@ mod tests {
 
     #[test]
     fn key_events_are_counted_with_the_time_they_waited() {
-        let run = || KEY_WAITS.lock().unwrap().run;
         let keys = Keys::new(true, false);
-        let before = run();
+        KEY_WAITS.lock().unwrap().run = KeyWaits::NONE;
         let now = NSProcessInfo::processInfo().systemUptime();
         keys.send(Key { code: 13, at: now - 90.0, ..DOWN });
         keys.send(Key { code: 0x38, at: now - 0.001, ..CHANGED });
         // Without a time it says nothing.
         keys.send(Key { code: 13, ..UP });
-        let after = run();
-        assert_eq!((after.events - before.events, after.late - before.late), (2, 1));
-        assert!((90_000.0..95_000.0).contains(&after.oldest_ms), "{after:?}");
+        let run = KEY_WAITS.lock().unwrap().run;
+        assert_eq!((run.events, run.late), (2, 1));
+        assert!((90_000.0..95_000.0).contains(&run.oldest_ms), "{run:?}");
     }
 
     #[test]
