@@ -5,7 +5,7 @@
 //! adds the mouse's travel to the block, whose address is in `rsi` there, and answers "yes" so that the title
 //! marks the block as looked with from the new values.
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use std::path::Path;
 use std::sync::OnceLock;

@@ -12,7 +12,7 @@
 //!
 //! What the readings mean is in [`crate::title_state`], the mouse as the camera in [`crate::title_look`].
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use std::path::Path;
 use std::sync::OnceLock;

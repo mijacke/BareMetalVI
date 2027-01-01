@@ -1,7 +1,7 @@
 //! What the readings of [`crate::title_controls`] say of the title. Nothing here reads the title, so all of it can be
 //! tested without it (#1245).
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use baremetal_hle::modules::gameinput::TitleState;
 

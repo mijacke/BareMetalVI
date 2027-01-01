@@ -1,7 +1,7 @@
 //! The stand-in pad through the controls file (`BAREMETAL_CONTROLS_FILE`, #1245): the held keys, the mouse and the
 //! host's controller go in, one pad comes out.
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use super::{
     LEFT, LEFT_SHOULDER, MOUSE_BUTTON4, MOUSE_BUTTON5, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT,

@@ -1,6 +1,6 @@
 //! The keys the on-screen prompts show (`BAREMETAL_BUTTON_HINTS`), as the controls file binds them (#1245).
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use super::{bind, mouse_look_on};
 

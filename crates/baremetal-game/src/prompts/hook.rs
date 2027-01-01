@@ -15,7 +15,7 @@
 //! live icon that holds all the looks and shows the one [`Pick`] gives now,
 //! so prompts already on screen follow the last device used.
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
