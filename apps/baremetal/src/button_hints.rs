@@ -280,28 +280,41 @@ unsafe extern "C" fn lookup_method(
     count: u64,
     name: u64,
 ) {
-    // The count is 32 bits wide; what the rest of its place holds says nothing.
-    let count_given = count as u32;
-    if count_given == 0 {
+    if count as u32 == 0 {
         // Were every call like this one, no prompt would change and nothing else would say why.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("button hints: a class lookup names no class"));
     }
-    let answered = class_name(count_given, name as usize)
-        .filter(|name| hook::answers(name.as_bytes()))
-        .and_then(|name| Some((name, domain_of(caller as usize, this as usize)?)))
-        .is_some_and(|(name, (vm, domain))| {
+    let answered = ours(caller as usize, this as usize, count, name as usize).is_some_and(
+        |(name, (vm, domain))| {
             let name = name.as_bytes();
             // SAFETY: the title's own arguments, and a name of ours that lives for the call.
             unsafe {
                 let text = name.as_ptr() as usize;
                 hook::on_class_lookup(vm, domain, out as usize, text, name.len() as u32)
             }
-        });
+        },
+    );
     if !answered {
         let arguments = [a, caller, this, out, count, name];
         baremetal_rt::call_guest(title(LOOKUP_METHOD), &arguments, 0);
     }
+}
+
+/// What the hook is asked with the arguments of [`lookup_method`]: the name, and the machine and the domain it is
+/// looked up in. `None` for all else, which the title's own method answers.
+fn ours(
+    caller: usize,
+    this: usize,
+    count: u64,
+    value: usize,
+) -> Option<(ClassName, (usize, usize))> {
+    // The count is 32 bits wide; what the rest of its place holds says nothing.
+    let name = class_name(count as u32, value)?;
+    if !hook::answers(name.as_bytes()) {
+        return None;
+    }
+    Some((name, domain_of(caller, this)?))
 }
 
 /// `N` bytes of the title's at `at` + `offset`; `None` where nothing can be read. What its objects lead to is not
@@ -481,13 +494,17 @@ mod tests {
 
     impl Call {
         fn new() -> Call {
+            Call::naming(TEXT)
+        }
+
+        fn naming(text: &'static [u8]) -> Call {
             let mut words = Box::new([0usize; 64]);
             let at = words.as_ptr() as usize;
             // A value at word 0 whose object is the string at word 8; `this` at word 16 leads to the traits at
             // word 24.
             words[2] = at + 8 * 8;
-            words[8] = TEXT.as_ptr() as usize;
-            words[12] = TEXT.len();
+            words[8] = text.as_ptr() as usize;
+            words[12] = text.len();
             words[16 + 2] = at + 24 * 8;
             words[24 + 5] = at + 40 * 8;
             words[24 + 8] = 0xd0;
@@ -555,6 +572,36 @@ mod tests {
             call.words[12] = len;
             assert_eq!(call.name(1), None, "{len}");
         }
+    }
+
+    /// What the live icons ask, and the first lookup of an icon. Each that is not ours goes to the title's own
+    /// method, where the icon finds the title's picture (`an_icon_shows_a_look_only_once_it_was_picked`).
+    #[test]
+    fn a_question_that_is_not_understood_is_left_to_the_title() {
+        for question in [
+            &b"wm_look.Current"[..],
+            b"wm_look.GaugeR",
+            b"platform_xbsx.input_icons.Main_Button_30",
+        ] {
+            let mut call = Call::naming(question);
+            let (this, value) = (call.at(16), call.at(0));
+            let asked = |call: &Call, count, value| {
+                ours(call.caller.as_ptr() as usize, this, count, value)
+                    .map(|(name, domain)| (name.as_bytes().to_vec(), domain))
+            };
+            let answer = Some((question.to_vec(), (0x77, 0xd0)));
+            assert_eq!(asked(&call, 1, value), answer);
+            // Only the lower half of the fifth argument counts.
+            assert_eq!(asked(&call, 0xffff_ffff_0000_0001, value), answer);
+            assert_eq!(asked(&call, 0xffff_ffff_0000_0000, value), None);
+            assert_eq!(asked(&call, 0, value), None);
+            // Were the fifth the value and the sixth the count.
+            assert_eq!(asked(&call, value as u64, 1), None);
+            call.caller[CALLER_BUSY_AT] = 1;
+            assert_eq!(asked(&call, 1, value), None);
+        }
+        let call = Call::new();
+        assert!(ours(call.caller.as_ptr() as usize, call.at(16), 1, call.at(0)).is_none());
     }
 
     #[test]

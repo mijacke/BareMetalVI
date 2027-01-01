@@ -1258,12 +1258,12 @@ pub(crate) struct Exported {
     pub(crate) numbers: u64,
 }
 
-/// Defines the live icon classes in `abc`: the markers, the base, and for
-/// each number of `numbers` a live class whose instances hold an instance
-/// of that icon in each look (`classes`: the class of each look of
-/// [`LOOKS`]) and show the one whose marker the probe answers with, frame
-/// by frame. With `vehicles` they hold the vehicles' looks too, and each
-/// icon is told which class to ask with ([`GAUGE_PROBES`]).
+/// Defines the live icon classes in `abc`: the markers, the classes the icons
+/// ask with, the base, and for each number of `numbers` a live class whose
+/// instances hold an instance of that icon in each look (`classes`: the class
+/// of each look of [`LOOKS`]) and show the one whose marker the probe answers
+/// with, frame by frame. With `vehicles` they hold the vehicles' looks too, and
+/// each icon is told which class to ask with ([`GAUGE_PROBES`]).
 fn live_classes(
     abc: &mut Abc,
     numbers: &[(u32, [Vec<u8>; LOOKS.len()])],
@@ -1277,7 +1277,18 @@ fn live_classes(
         .iter()
         .map(|marker| abc.class_name(marker))
         .collect::<Option<_>>()?;
-    for &marker in &markers {
+    // The names asked with are classes too, and no look's. Where the hook leaves a question to the
+    // title's own lookup, that lookup finds one, and the icon shows the title's picture. Without them
+    // it would find nothing and stop the icon's code half way.
+    let mut asked: Vec<&[u8]> = vec![LOOK_PROBE];
+    if vehicles {
+        asked.extend(GAUGE_PROBES.map(|(_, probe)| probe));
+    }
+    let asked: Vec<u32> = asked
+        .into_iter()
+        .map(|probe| abc.class_name(probe))
+        .collect::<Option<_>>()?;
+    for &marker in markers.iter().chain(&asked) {
         let constructor = Body {
             parameters: 0,
             max_stack: 1,
@@ -1292,6 +1303,59 @@ fn live_classes(
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
     let base = abc.class_name(LIVE_BASE)?;
+    let parameters = count as u32 + u32::from(vehicles);
+    let live = live_base(abc, &markers, vehicles);
+    let methods = vec![(live.frame, live.on_frame)];
+    abc.class(base, &sprite, live.constructor, &live.fields, methods)?;
+
+    let mut live_ancestry = sprite;
+    live_ancestry.push(base);
+    for (number, classes) in numbers {
+        let live_name = icon_class(LIVE_PLATFORM, *number);
+        for full in std::iter::once(live_name.as_slice()).chain(
+            aliases
+                .iter()
+                .filter(|(n, _)| n == number)
+                .map(|(_, name)| name.as_slice()),
+        ) {
+            let name = abc.class_name(full)?;
+            let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
+            for class in &classes[..count] {
+                let class = abc.class_name(class)?;
+                code = code.getlex(class);
+            }
+            if vehicles {
+                let asks = GAUGE_PROBES
+                    .iter()
+                    .find(|(gauge, _)| gauge == number)
+                    .map_or(LOOK_PROBE, |&(_, asks)| asks);
+                code = code.pushstring(abc.string(asks));
+            }
+            code = code.constructsuper(parameters).returnvoid();
+            let constructor = Body {
+                parameters: 0,
+                max_stack: parameters + 1,
+                locals: 1,
+                code,
+            };
+            abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
+        }
+    }
+    Some(())
+}
+
+/// The base class of the live icons.
+struct LiveBase {
+    constructor: Body,
+    /// The handler's name and code.
+    frame: u32,
+    on_frame: Body,
+    fields: Vec<u32>,
+}
+
+/// [`LiveBase`] for the looks with these `markers`; see [`live_classes`].
+fn live_base(abc: &mut Abc, markers: &[u32], vehicles: bool) -> LiveBase {
+    let count = markers.len();
     let slots: Vec<u32> = (0..count)
         .map(|i| abc.qname(b"", format!("wmLook{i}").as_bytes()))
         .collect();
@@ -1332,6 +1396,15 @@ fn live_classes(
             .getlocal(index as u8 + 1)
             .construct(0)
             .setproperty(slot);
+    }
+    // A look is seen only once it was picked: until the first answer, and without one, the title's
+    // picture is, whatever lies on top of it.
+    for &slot in slots.iter().skip(1) {
+        code = code
+            .getlocal(0)
+            .getproperty(slot)
+            .pushfalse()
+            .setproperty(visible);
     }
     for &slot in &slots {
         code = code
@@ -1399,42 +1472,12 @@ fn live_classes(
     };
     let mut fields = slots;
     fields.extend(probe);
-    abc.class(base, &sprite, constructor, &fields, vec![(frame, on_frame)])?;
-
-    let mut live_ancestry = sprite;
-    live_ancestry.push(base);
-    for (number, classes) in numbers {
-        let live_name = icon_class(LIVE_PLATFORM, *number);
-        for full in std::iter::once(live_name.as_slice()).chain(
-            aliases
-                .iter()
-                .filter(|(n, _)| n == number)
-                .map(|(_, name)| name.as_slice()),
-        ) {
-            let name = abc.class_name(full)?;
-            let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-            for class in &classes[..count] {
-                let class = abc.class_name(class)?;
-                code = code.getlex(class);
-            }
-            if vehicles {
-                let asks = GAUGE_PROBES
-                    .iter()
-                    .find(|(gauge, _)| gauge == number)
-                    .map_or(LOOK_PROBE, |&(_, asks)| asks);
-                code = code.pushstring(abc.string(asks));
-            }
-            code = code.constructsuper(parameters).returnvoid();
-            let constructor = Body {
-                parameters: 0,
-                max_stack: parameters + 1,
-                locals: 1,
-                code,
-            };
-            abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
-        }
+    LiveBase {
+        constructor,
+        frame,
+        on_frame,
+        fields,
     }
-    Some(())
 }
 
 /// `base` (an icon movie, as the title's or redrawn) with a copy of each
@@ -2060,6 +2103,254 @@ mod tests {
             assert_eq!(letter.get(), Some(char::from(key)));
             assert_ne!(drawn, original);
         }
+    }
+
+    /// A live icon's code run by hand: as much of the script's machine as [`super::live_base`] writes for.
+    mod stage {
+        use std::collections::HashMap;
+
+        use super::super::{Abc, LIVE_BASE, LOOK_MARKERS, LiveBase, live_base};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Value {
+            Null,
+            Bool(bool),
+            Text(u32),
+            Class(u32),
+            /// The place of a look's picture in [`Stage::visible`].
+            Look(usize),
+            This,
+            Other,
+        }
+
+        /// The script stopped at an error.
+        #[derive(Debug)]
+        pub(super) struct Thrown;
+
+        /// What a question is answered with.
+        pub(super) type Answer = Result<Value, Thrown>;
+
+        pub(super) struct Stage {
+            abc: Abc,
+            live: LiveBase,
+            pub(super) markers: Vec<u32>,
+            fields: HashMap<u32, Value>,
+            visible: Vec<bool>,
+            /// The looks' pictures on the icon, the topmost last.
+            children: Vec<usize>,
+            pub(super) answer: Box<dyn Fn() -> Answer>,
+        }
+
+        fn number(code: &[u8], at: &mut usize) -> u32 {
+            let mut value = 0;
+            for shift in (0..).step_by(7) {
+                let byte = code[*at];
+                *at += 1;
+                value |= u32::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            value
+        }
+
+        impl Stage {
+            pub(super) fn new(looks: usize, vehicles: bool) -> Stage {
+                let mut abc = Abc::new();
+                let markers: Vec<u32> = LOOK_MARKERS[..looks]
+                    .iter()
+                    .map(|marker| abc.class_name(marker).unwrap())
+                    .collect();
+                let live = live_base(&mut abc, &markers, vehicles);
+                Stage {
+                    abc,
+                    live,
+                    markers,
+                    fields: HashMap::new(),
+                    visible: Vec::new(),
+                    children: Vec::new(),
+                    answer: Box::new(|| Err(Thrown)),
+                }
+            }
+
+            /// Makes the icon, with a class of its own for each look's picture.
+            pub(super) fn make(&mut self) -> Result<(), Thrown> {
+                let mut locals = vec![Value::This];
+                locals
+                    .extend((1..=self.markers.len() as u32).map(|look| Value::Class(1000 + look)));
+                locals.push(Value::Text(1));
+                let code = self.live.constructor.code.0.clone();
+                self.run(&code, locals)
+            }
+
+            pub(super) fn frame(&mut self) -> Result<(), Thrown> {
+                let code = self.live.on_frame.code.0.clone();
+                self.run(&code, vec![Value::This, Value::Null])
+            }
+
+            /// The looks that are visible, the one the player sees last.
+            pub(super) fn seen(&self) -> Vec<usize> {
+                let seen = self.children.iter().copied();
+                seen.filter(|&look| self.visible[look]).collect()
+            }
+
+            fn run(&mut self, code: &[u8], mut locals: Vec<Value>) -> Result<(), Thrown> {
+                let [visible, add_child, domain] = [&b"visible"[..], b"addChild", b"currentDomain"]
+                    .map(|n| self.abc.qname(b"", n));
+                locals.resize(16, Value::Other);
+                let mut stack: Vec<Value> = Vec::new();
+                let mut at = 0;
+                while at < code.len() {
+                    let op = code[at];
+                    at += 1;
+                    let mut next = || number(code, &mut at);
+                    match op {
+                        0xD0..=0xD3 => stack.push(locals[usize::from(op - 0xD0)]),
+                        0x62 => stack.push(locals[next() as usize]),
+                        0xD4..=0xD7 => locals[usize::from(op - 0xD4)] = stack.pop().unwrap(),
+                        0x20 => stack.push(Value::Null),
+                        0x26 | 0x27 => stack.push(Value::Bool(op == 0x26)),
+                        0x24 => {
+                            next();
+                            stack.push(Value::Other);
+                        }
+                        0x2C => stack.push(Value::Text(next())),
+                        // A new scope.
+                        0x30 => assert!(stack.pop().is_some()),
+                        0x96 => {
+                            let value = stack.pop().unwrap();
+                            stack.push(Value::Bool(value != Value::Bool(true)));
+                        }
+                        0xA8 | 0xAC => {
+                            let (right, left) = (stack.pop().unwrap(), stack.pop().unwrap());
+                            let both = left == Value::Bool(true) && right == left;
+                            stack.push(Value::Bool(if op == 0xA8 { both } else { left == right }));
+                        }
+                        0x76 => assert!(matches!(stack.last(), Some(Value::Bool(_)))),
+                        0x47 => return Ok(()),
+                        // The base's constructor.
+                        0x49 => {
+                            assert_eq!(next(), 0);
+                            assert_eq!(stack.pop(), Some(Value::This));
+                        }
+                        0x42 => {
+                            assert_eq!(next(), 0);
+                            assert!(matches!(stack.pop(), Some(Value::Class(_))));
+                            self.visible.push(true);
+                            stack.push(Value::Look(self.visible.len() - 1));
+                        }
+                        0x60 => stack.push(Value::Class(next())),
+                        0x66 => {
+                            let name = next();
+                            let value = match stack.pop().unwrap() {
+                                Value::This if name == self.live.frame => Value::Other,
+                                Value::This => self.fields[&name],
+                                Value::Class(_) if name == domain => Value::Other,
+                                other => panic!("a property of {other:?}"),
+                            };
+                            stack.push(value);
+                        }
+                        0x61 => {
+                            let name = next();
+                            let value = stack.pop().unwrap();
+                            match (stack.pop().unwrap(), value) {
+                                (Value::This, value) => {
+                                    assert!(self.live.fields.contains(&name));
+                                    self.fields.insert(name, value);
+                                }
+                                (Value::Look(look), Value::Bool(value)) if name == visible => {
+                                    self.visible[look] = value;
+                                }
+                                other => panic!("sets {other:?}"),
+                            }
+                        }
+                        // The question.
+                        0x46 => {
+                            let _ = (next(), next());
+                            assert!(matches!(stack.pop(), Some(Value::Text(_))));
+                            stack.pop().unwrap();
+                            stack.push((self.answer)()?);
+                        }
+                        0x4F => {
+                            let (name, count) = (next(), next() as usize);
+                            let arguments = stack.split_off(stack.len() - count);
+                            assert_eq!(stack.pop(), Some(Value::This));
+                            if name == add_child {
+                                let [Value::Look(look)] = arguments[..] else {
+                                    panic!("adds {arguments:?}");
+                                };
+                                self.children.push(look);
+                            } else if name == self.live.frame {
+                                self.frame()?;
+                            }
+                        }
+                        _ => panic!("instruction {op:#x}"),
+                    }
+                }
+                panic!("no end");
+            }
+        }
+
+        /// Whether `body`, a whole `DoABC` tag, defines the class `full`.
+        pub(super) fn defines(mut abc: Abc, full: &[u8]) -> bool {
+            let name = abc.class_name(full).unwrap();
+            assert!(name < 0x80 && abc.class_name(LIVE_BASE).unwrap() < 0x80);
+            let body = abc.do_abc().unwrap();
+            // A script's one trait: the class of that name, in slot 1.
+            body.windows(4).any(|w| w == [1, name as u8, 4, 1])
+        }
+    }
+
+    /// The player sees a key only where the question which keys hold was answered. Else the title's own picture is
+    /// what shows, and not the look that lies on top, the pilot's.
+    #[test]
+    fn an_icon_shows_a_look_only_once_it_was_picked() {
+        use stage::{Stage, Thrown, Value};
+        for (looks, vehicles) in [(super::LOOKS_ON_FOOT, false), (super::LOOKS.len(), true)] {
+            for look in 0..looks {
+                let mut icon = Stage::new(looks, vehicles);
+                let marker = icon.markers[look];
+                icon.answer = Box::new(move || Ok(Value::Class(marker)));
+                icon.make().unwrap();
+                assert_eq!(icon.seen(), [look]);
+                // The title's own lookup answers with the class of the name asked with, which is no look's: also
+                // an icon already on screen goes back to the title's picture.
+                icon.answer = Box::new(|| Ok(Value::Class(999)));
+                icon.frame().unwrap();
+                assert_eq!(icon.seen(), [0], "after look {look}");
+            }
+            // No answer at all: nothing, or an error that stops the code.
+            let mut icon = Stage::new(looks, vehicles);
+            icon.answer = Box::new(|| Ok(Value::Null));
+            icon.make().unwrap();
+            assert_eq!(icon.seen(), [0]);
+            let mut icon = Stage::new(looks, vehicles);
+            icon.answer = Box::new(|| Err(Thrown));
+            assert!(icon.make().is_err());
+            assert_eq!(icon.seen(), [0], "stopped, {looks} looks");
+        }
+    }
+
+    /// So that a question the hook leaves to the title's own lookup finds something: every one of them, if the
+    /// lookup's arguments are not what the host takes them for.
+    #[test]
+    fn the_names_the_icons_ask_with_are_classes_and_no_looks() {
+        use super::{Abc, GAUGE_PROBES, LOOK_MARKERS, LOOK_PROBE, icon_class, live_classes};
+        let defined = |vehicles, name: &[u8]| {
+            let mut abc = Abc::new();
+            let classes =
+                super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 26));
+            live_classes(&mut abc, &[(26, classes)], &[], vehicles).unwrap();
+            stage::defines(abc, name)
+        };
+        assert!(defined(false, LOOK_PROBE));
+        assert!(defined(true, LOOK_PROBE));
+        for (_, probe) in GAUGE_PROBES {
+            assert!(defined(true, probe));
+            assert!(!LOOK_MARKERS.contains(&probe));
+        }
+        assert!(defined(true, LOOK_MARKERS[6]));
+        assert!(!defined(true, b"wm_look.Other"));
     }
 
     #[test]
