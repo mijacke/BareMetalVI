@@ -4,12 +4,17 @@
 //!
 //! A `layout` line picks the defaults: `classic` (the fixed table's keys, each action one pad control) or `pc`
 //! (sprint on Space, the mouse buttons on the triggers, driving and flying keys). The file is written on the
-//! first run with every other line commented out. A line in it replaces that action's keys; `none` unbinds. An
-//! edit is taken up while the title runs.
+//! first run, for `pc`, with every other line commented out. A line in it replaces that action's keys; `none`
+//! unbinds. An edit is taken up while the title runs.
 //!
-//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
+//! What is read is a plain file of at most [`MOST_BYTES`], which a link may lead to. What is made is a new file
+//! directly in the program's data folder, and nothing else ([`make`]).
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use std::collections::HashMap;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 /// The defaults of a layout: its actions' keys, and the options it sets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +58,9 @@ impl Layout {
             .unwrap_or_default()
     }
 }
+
+/// The layout of a file that the program writes, and the keys that hold when the file cannot be read.
+const NEW: Layout = Layout::Pc;
 
 fn is_option(name: &str) -> bool {
     OPTIONS.iter().any(|o| o.0 == name)
@@ -307,22 +315,103 @@ fn actions(layout: Layout) -> impl Iterator<Item = (&'static str, &'static str)>
 }
 
 /// The controls file's path: `BAREMETAL_CONTROLS_FILE`'s; `None` when it is not set (the fixed table holds).
-pub(super) fn path() -> Option<std::path::PathBuf> {
+pub(super) fn path() -> Option<PathBuf> {
     let path = baremetal_core::switches::CONTROLS_FILE.var().ok()?;
     let path = path.trim();
-    (!path.is_empty() && path != "0").then(|| std::path::PathBuf::from(path))
+    (!path.is_empty() && path != "0").then(|| PathBuf::from(path))
+}
+
+/// The largest controls file that is read. A new one has about 3,000 bytes.
+const MOST_BYTES: u64 = 64 * 1024;
+
+/// The text of the plain file that `path` names or that a link there leads to. Anything else is an error, and is
+/// not opened: a pipe would hold up the start, a device like `/dev/zero` would fill the memory.
+fn read_plain(path: &Path) -> io::Result<String> {
+    let plain = |found: std::fs::Metadata| match found.is_file() {
+        true => Ok(()),
+        false => Err(io::Error::new(ErrorKind::InvalidInput, "not a plain file")),
+    };
+    plain(std::fs::metadata(path)?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Something else may have taken its place since: opening a pipe does not wait then, and the open file is asked.
+    #[cfg(target_os = "macos")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    plain(file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(MOST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MOST_BYTES {
+        let why = format!("larger than {MOST_BYTES} bytes");
+        return Err(io::Error::new(ErrorKind::FileTooLarge, why));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "not plain text (UTF-8)"))
+}
+
+/// The one folder where the program makes the file by itself: its data folder (`BAREMETAL_DATA_DIR`, else the
+/// config's, else the user's), which holds what the player keeps. The cache folder may be deleted at any time.
+fn support_folder() -> Result<PathBuf, String> {
+    baremetal_core::Config::load()
+        .and_then(|config| config.data_subdir(""))
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Writes the first text to `path`, where nothing is: only directly in the folder `support`, both without links,
+/// and no folder is made. Never over what is there, and never through a link that leads nowhere.
+fn make(path: &Path, support: &Path) -> Result<(), String> {
+    let said = |e: io::Error| e.to_string();
+    let name = path.file_name().ok_or("the path names no file")?;
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let support = support.canonicalize().map_err(said)?;
+    if folder.canonicalize().ok().as_ref() != Some(&support) {
+        return Err(format!(
+            "it is made only in the data folder, {}",
+            support.display()
+        ));
+    }
+    let file = support.join(name);
+    let mut new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .map_err(said)?;
+    new.write_all(Bindings::template(NEW).as_bytes())
+        .map_err(|e| {
+            // Half a file could lack its `layout` line.
+            let _ = std::fs::remove_file(&file);
+            said(e)
+        })
+}
+
+/// Whether `what` differs from the last call's: several parts of the host read the file at the start, and what
+/// one of them has told is not told again.
+fn is_news(what: &str) -> bool {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let news = *last != what;
+    what.clone_into(&mut last);
+    news
 }
 
 /// Debounced hot-reload watcher for the controls file (polls mtime at most every 500 ms).
 pub(super) struct Watcher {
-    path: Option<std::path::PathBuf>,
+    path: Option<PathBuf>,
     last_check: std::time::Instant,
     last_modified: Option<std::time::SystemTime>,
 }
 
 impl Default for Watcher {
     fn default() -> Self {
-        let path = path();
+        Self::of(path())
+    }
+}
+
+impl Watcher {
+    fn of(path: Option<PathBuf>) -> Self {
         let last_modified = path
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
@@ -333,11 +422,9 @@ impl Default for Watcher {
             last_modified,
         }
     }
-}
 
-impl Watcher {
-    /// Checks for an updated the controls file at most every 500 ms; returns
-    /// freshly parsed `Bindings` when the file's modification time changes.
+    /// Checks for an updated controls file at most every 500 ms; returns freshly parsed `Bindings` when the
+    /// file's modification time changes. A file that cannot be read leaves the bindings as they are.
     pub(super) fn poll(&mut self) -> Option<Bindings> {
         let path = self.path.as_ref()?;
         let now = std::time::Instant::now();
@@ -350,36 +437,50 @@ impl Watcher {
             return None;
         }
         self.last_modified = Some(modified);
-        let text = std::fs::read_to_string(path).ok()?;
-        tracing::info!(path = %path.display(), "controls: reloaded after edit");
-        Some(Bindings::parse(&text))
+        match read_plain(path) {
+            Ok(text) => {
+                tracing::info!(path = %path.display(), "controls: reloaded after edit");
+                Some(Bindings::parse(&text))
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "controls: the edit was not read");
+                None
+            }
+        }
     }
 }
 
 /// Reads the file, writing the template when there is none.
 pub(super) fn load() -> Bindings {
-    let Some(path) = path() else {
-        return Bindings::default();
-    };
-    match std::fs::read_to_string(&path) {
+    match path() {
+        Some(path) => load_from(&path, support_folder),
+        None => Bindings::default(),
+    }
+}
+
+/// [`load`] for a path. Where there is no file to read, the keys of a new one hold, whether it can be made or not.
+fn load_from(path: &Path, support: impl FnOnce() -> Result<PathBuf, String>) -> Bindings {
+    let error = match read_plain(path) {
         Ok(text) => {
             tracing::info!(path = %path.display(), "controls: read");
-            Bindings::parse(&text)
+            return Bindings::parse(&text);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match support().and_then(|folder| make(path, &folder)) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "controls: a new file was made");
+                    return Bindings::parse(&Bindings::template(NEW));
+                }
+                Err(why) => format!("there is no file, and none was made: {why}"),
             }
-            if let Err(e) = std::fs::write(&path, Bindings::template(Layout::default())) {
-                tracing::warn!(path = %path.display(), error = %e, "controls: the template was not written");
-            }
-            Bindings::default()
         }
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "controls: not read");
-            Bindings::default()
-        }
+        Err(e) => e.to_string(),
+    };
+    if is_news(&error) {
+        let layout = NEW.name();
+        tracing::warn!(path = %path.display(), error, layout, "controls: not read, the layout's own keys hold");
     }
+    Bindings::parse(&Bindings::template(NEW))
 }
 
 #[test]
@@ -463,5 +564,194 @@ fn a_layout_line_picks_the_defaults_and_the_files_lines_go_over_them() {
             read.keys("confirm"),
             Bindings::parse(&format!("layout = {}", layout.name())).keys("confirm")
         );
+    }
+}
+
+/// What [`load_from`] gives for `path` with the data folder `data`; `None` if it still reads after 5 s.
+#[cfg(test)]
+fn loaded(path: &Path, data: &Path) -> Option<Bindings> {
+    let (path, data) = (path.to_owned(), data.to_owned());
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tell.send(load_from(&path, || Ok(data)));
+    });
+    told.recv_timeout(std::time::Duration::from_secs(5)).ok()
+}
+
+/// A folder with the data folder `data` in it, and a name there where nothing is.
+#[cfg(test)]
+fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let file = data.join("controls.txt");
+    (root, data, file)
+}
+
+#[test]
+fn a_new_file_is_for_the_pc_layout_which_holds_at_once() {
+    let (_root, data, file) = folders();
+    for _ in 0..2 {
+        // First made, then read.
+        let read = loaded(&file, &data).unwrap();
+        assert_eq!(read.layout, Layout::Pc);
+        assert_eq!(read.keys("sprint"), [0x20]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, Bindings::template(Layout::Pc));
+    }
+}
+
+#[test]
+fn a_file_is_made_only_in_the_data_folder_and_never_over_another() {
+    let (root, data, file) = folders();
+    let root = root.path();
+    std::fs::create_dir(data.join("saves")).unwrap();
+    for elsewhere in [
+        root.join("controls.txt"),
+        data.join("../controls.txt"),
+        data.join("saves/controls.txt"),
+        root.join("new/folder/controls.txt"),
+        data.join("new/controls.txt"),
+    ] {
+        let read = loaded(&elsewhere, &data).unwrap();
+        assert!(!elsewhere.exists(), "{}", elsewhere.display());
+        // The keys of a new file hold all the same.
+        assert_eq!(read.layout, Layout::Pc);
+    }
+    assert!(!root.join("new").exists() && !data.join("new").exists());
+    assert!(make(&data.join(".."), &data).is_err());
+    // A file that is there is read wherever it lies, and stays as it is.
+    for there in [root.join("mine.txt"), file.clone()] {
+        std::fs::write(&there, "layout = classic\njump = Q\n").unwrap();
+        let read = loaded(&there, &data).unwrap();
+        assert_eq!(
+            (read.layout, read.keys("jump")),
+            (Layout::Classic, &b"Q"[..])
+        );
+        assert!(make(&there, there.parent().unwrap()).is_err());
+        let text = std::fs::read_to_string(&there).unwrap();
+        assert_eq!(text, "layout = classic\njump = Q\n");
+    }
+    // The data folder may be named through a link, or the file through another name of that folder.
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&data, root.join("link")).unwrap();
+    loaded(&root.join("link/controls.txt"), &data).unwrap();
+    assert!(file.is_file());
+}
+
+#[test]
+fn a_link_is_read_through_but_no_file_is_made_through_one() {
+    use std::os::unix::fs::symlink;
+    let (root, data, file) = folders();
+    let (target, nowhere) = (
+        root.path().join("target.txt"),
+        root.path().join("nowhere.txt"),
+    );
+    std::fs::write(&target, "jump = Q\n").unwrap();
+    symlink(&target, &file).unwrap();
+    assert_eq!(loaded(&file, &data).unwrap().keys("jump"), b"Q");
+    std::fs::remove_file(&file).unwrap();
+    symlink(&nowhere, &file).unwrap();
+    let read = loaded(&file, &data).unwrap();
+    assert!(!nowhere.exists() && file.is_symlink());
+    assert_eq!(read.layout, Layout::Pc);
+}
+
+#[test]
+fn only_a_plain_file_is_read() {
+    let (_root, data, _) = folders();
+    let (pipe, socket) = (data.join("pipe"), data.join("socket"));
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&pipe)
+        .status();
+    assert!(made.unwrap().success());
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::os::unix::fs::symlink("/dev/null", data.join("link")).unwrap();
+    for (what, path) in [
+        ("pipe", pipe),
+        ("folder", data.clone()),
+        ("socket", socket),
+        // A device that ends, so that a mistake here does not fill the memory.
+        ("device", PathBuf::from("/dev/null")),
+        ("link to a device", data.join("link")),
+    ] {
+        let read = loaded(&path, &data).unwrap_or_else(|| panic!("the {what} holds up the start"));
+        assert_eq!(read.layout, Layout::Pc, "{what}");
+        let said = read_plain(&path).unwrap_err().to_string();
+        assert_eq!(said, "not a plain file", "{what}");
+    }
+}
+
+#[test]
+fn a_file_over_the_limit_or_without_text_is_not_read() {
+    let (_root, data, file) = folders();
+    let line = "layout = classic\njump = Q\n";
+    let most = usize::try_from(MOST_BYTES).unwrap();
+    let full = format!("{line}{}", ";".repeat(most - line.len()));
+    std::fs::write(&file, &full).unwrap();
+    assert_eq!(loaded(&file, &data).unwrap().keys("jump"), b"Q");
+    for bytes in [
+        format!("{full};").into_bytes(),
+        [line.as_bytes(), &[0xFF]].concat(),
+    ] {
+        std::fs::write(&file, &bytes).unwrap();
+        let read = loaded(&file, &data).unwrap();
+        assert_eq!((read.layout, read.keys("jump")), (Layout::Pc, &b"B"[..]));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn an_edit_is_taken_up_and_one_that_cannot_be_read_leaves_the_keys() {
+    let (_root, _data, file) = folders();
+    std::fs::write(&file, "jump = Q\n").unwrap();
+    let mut watcher = Watcher::of(Some(file.clone()));
+    let mut look = || {
+        watcher.last_check -= std::time::Duration::from_secs(1);
+        // The file's time may have gone on by less than the disk notes.
+        watcher.last_modified = watcher
+            .last_modified
+            .map(|t| t - std::time::Duration::from_secs(1));
+        watcher.poll()
+    };
+    assert_eq!(look().unwrap().keys("jump"), b"Q");
+    std::fs::write(&file, "jump = E\n").unwrap();
+    assert_eq!(look().unwrap().keys("jump"), b"E");
+    std::fs::write(&file, ";".repeat(usize::try_from(MOST_BYTES).unwrap() + 1)).unwrap();
+    assert!(look().is_none());
+    std::fs::remove_file(&file).unwrap();
+    assert!(look().is_none());
+    std::fs::create_dir(&file).unwrap();
+    assert!(look().is_none());
+}
+
+/// The whole way from the switches, in a program of its own, as the switches are the process's.
+#[test]
+fn the_switch_makes_a_file_in_the_data_folder_and_not_in_the_cache() {
+    use baremetal_core::switches::{CACHE_DIR, CONFIG, CONTROLS_FILE, DATA_DIR};
+    const INSIDE: &str = "CONTROLS_TEST_CHILD";
+    if std::env::var_os(INSIDE).is_some() {
+        return println!("layout={}", load().layout.name());
+    }
+    let (root, data, file) = folders();
+    let cache = root.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    for (path, made) in [(cache.join("controls.txt"), false), (file, true)] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(concat!(
+                "modules::gameinput::bind::",
+                "the_switch_makes_a_file_in_the_data_folder_and_not_in_the_cache"
+            ))
+            .env(INSIDE, "1")
+            .env(CONTROLS_FILE.name, &path)
+            .env(DATA_DIR.name, &data)
+            .env(CACHE_DIR.name, &cache)
+            .env_remove(CONFIG.name)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("layout=pc"), "{said}");
+        assert_eq!(path.exists(), made, "{}", path.display());
     }
 }
