@@ -237,7 +237,7 @@ fn look_at(
             Err(miss) => seat = Some(Err(miss)),
         }
     }
-    watch.out_key(out_key, seat.is_some(), now);
+    watch.out_key(out_key, playing, now);
     watch.state(map, playing, seat, unarmed, now)
 }
 
@@ -1047,6 +1047,27 @@ mod tests {
         assert_eq!(see(&mut watch, &on_foot, now + 200_000), AT_THE_WHEEL);
     }
 
+    /// The map counts as open for half a second after the title has closed it. F pressed in that time gets out all the
+    /// same, so the seat is not held and W is no trigger on foot.
+    #[test]
+    fn getting_out_with_f_right_after_the_map_ends_the_seat_at_once() {
+        let out = car().with(|m| m.driver(0xffff_ffff));
+        for (f, driving) in [(true, false), (false, true)] {
+            let mut watch = Watch::default();
+            let mut look = |made: &Made, last_map: u64, f: bool, now: u64| {
+                let read = |at: u64, out: &mut [u8]| made.read(at, out);
+                look_at(&mut watch, IMAGE, &read, last_map, f, now)
+            };
+            assert_eq!(look(&car(), 0, false, START), AT_THE_WHEEL);
+            let closed = START + 1_000_000;
+            assert!(look(&car(), closed, false, closed).map);
+            assert!(look(&car(), closed, f, closed + 300_000).map);
+            assert!(look(&car(), closed, false, closed + 400_000).map);
+            let state = look(&out, closed, false, closed + 508_000);
+            assert_eq!((state.map, state.driving), (false, driving), "F: {f}");
+        }
+    }
+
     /// Runs the test `name` in a process of its own, with `value` in [`CHILD`].
     fn child(name: &str, value: &str) -> std::process::Output {
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -1126,9 +1147,10 @@ mod tests {
         driver(0xffff_ffff);
         assert!(look().driving, "without the key it may be a gap");
         driver(TO_PLAYER);
-        gameinput::set_live_key(OUT_KEY, true);
+        // The key itself and not the constant, so that another key there fails.
+        gameinput::set_live_key(b'F', true);
         assert!(look().driving);
-        gameinput::set_live_key(OUT_KEY, false);
+        gameinput::set_live_key(b'F', false);
         assert!(look().driving);
         driver(0xffff_ffff);
         assert!(!look().driving);

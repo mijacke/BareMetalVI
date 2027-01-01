@@ -320,7 +320,8 @@ impl Watch {
         }
     }
 
-    /// The key that gets in and out of a vehicle is `down` or not at `now`, `in_play` or in a menu or on the map.
+    /// The key that gets in and out of a vehicle is `down` or not at `now`, `in_play` or in a menu. The map is play
+    /// here: it counts as open for a moment after the title has closed it, and the title has the key by then.
     pub(crate) fn out_key(&mut self, down: bool, in_play: bool, now: u64) {
         let seated = in_play.then_some(self.hold.seat.is_some());
         self.hold.out_key.look(down, seated, now);
