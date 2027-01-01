@@ -527,6 +527,21 @@ fn on_the_map_a_click_is_a_and_a_second_drag_is_none() {
             }
             assert!(clicked);
             assert_eq!(run.frame().buttons, 0);
+            // At five frames a second too: the click ends with the hand, and its A begins then, not after the read. More
+            // than one try, as the A lasts 120 ms and a busy Mac can be late for it.
+            let slow_click = || {
+                run.polls(20);
+                set_live_mouse_button(0, true);
+                run.polls(50);
+                set_live_mouse_button(0, false);
+                run.polls(20);
+                let seen = run.read().buttons == A;
+                run.polls(190);
+                seen | (run.read().buttons == A)
+            };
+            assert!((0..3).any(|_| slow_click()));
+            run.polls(190);
+            assert_eq!(run.read().buttons, 0);
             // Dragged, let go and taken again within one frame.
             set_live_mouse_button(0, true);
             run.frame();
