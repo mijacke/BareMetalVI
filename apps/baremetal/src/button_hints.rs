@@ -10,6 +10,9 @@
 //!   pointer in a table. A host function goes there too: for an icon class it looks up the class of the look picked
 //!   now, and anything else goes to the title's own function. So prompts already on screen follow the choice.
 //!
+//! With a controls file the keys have a look for each place the player can be in (on foot, in menus and on the map,
+//! at the wheel, flying), and the look picked follows the bindings (`gameinput::key_context`).
+//!
 //! No code is changed, so it works with every lift. Off (`xbox`, the default) nothing is placed.
 //!
 //! Method and the two places of the supported build: the prompt port of WinMac by sahib453 and the WinMac
@@ -18,14 +21,15 @@
 //! Origin of the method: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
 
 use anyhow::Result;
 use baremetal_core::button_hints::{self, Hints, Look};
 use baremetal_core::pad::{PadControl, fallback_key};
 use baremetal_core::switches::BUTTON_HINTS;
-use baremetal_game::prompts::{self, Style, hook};
+use baremetal_game::prompts::{self, KeyboardLabels, Style, hook};
 use baremetal_gpu::native::safe_read;
+use baremetal_hle::modules::gameinput::{self, KeyContext, KeyLabels};
 use baremetal_loader::resolution::{Patched, Place, matches};
 use baremetal_rt::Binding;
 
@@ -106,21 +110,28 @@ pub unsafe fn install(base: usize, size: usize) -> Result<()> {
     BASE.store(base, Release);
     button_hints::choose(hints);
     crate::mac_layout::use_letters();
-    // The controls file's keys where there is one, else the fixed table's.
-    let (play, menu) = baremetal_hle::modules::gameinput::bound_keys()
-        .map(|keys| (keys.play, keys.menu))
-        .unwrap_or_else(|| bound_keys(baremetal_hle::modules::gameinput::mouse_look_on()));
-    prompts::use_bound_keys(play, menu);
-    if let Some(spin) = baremetal_hle::modules::gameinput::spin_key() {
+    // The controls file's keys where there is one, else the fixed table's, which are the same everywhere.
+    let from_file = gameinput::bound_keys();
+    let follows = from_file.is_some();
+    prompts::use_bound_keys(
+        from_file.map_or_else(|| fixed_labels(gameinput::mouse_look_on()), labels_of),
+    );
+    if let Some(spin) = gameinput::spin_key() {
         prompts::use_spin_key(spin);
     }
-    let pick = || match button_hints::look() {
-        Look::Keys => Some(Style::KeyCaps),
-        Look::PlayStation => Some(Style::PlayStation),
-        Look::Nintendo => Some(Style::Nintendo),
-        Look::Xbox => None,
+    let pick = move || {
+        let keys = if follows {
+            keys_of(gameinput::key_context())
+        } else {
+            Style::KeyCaps
+        };
+        let look = button_hints::look();
+        if look == Look::Keys {
+            note_keys(keys);
+        }
+        style_of(look, keys)
     };
-    let styles = vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo];
+    let styles = styles(follows);
     // SAFETY: the three functions below have the arguments the hook calls them with; nothing runs yet.
     unsafe {
         hook::install(
@@ -147,7 +158,50 @@ pub unsafe fn install(base: usize, size: usize) -> Result<()> {
             .store(lookup as usize, Release);
     }
     println!("button hints   {hints:?}: the prompts' pictures follow the View menu");
+    if follows {
+        println!(
+            "button hints   the keys shown follow what the player does: on foot, in menus, driving, flying"
+        );
+    }
     Ok(())
+}
+
+/// The looks the icon movie is drawn in. Each costs a copy of it, so a place the keys do not differ in has none.
+fn styles(follows: bool) -> Vec<Style> {
+    let mut styles = vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo];
+    if follows {
+        styles.extend([Style::MenuKeys, Style::DriveKeys, Style::FlightKeys]);
+    }
+    styles
+}
+
+/// The look with the keys that hold in `context`.
+fn keys_of(context: KeyContext) -> Style {
+    match context {
+        KeyContext::Foot => Style::KeyCaps,
+        KeyContext::Menu => Style::MenuKeys,
+        KeyContext::Drive => Style::DriveKeys,
+        KeyContext::Flight => Style::FlightKeys,
+    }
+}
+
+/// The pictures for a choice; `keys` when it is the keyboard's.
+fn style_of(look: Look, keys: Style) -> Option<Style> {
+    match look {
+        Look::Keys => Some(keys),
+        Look::PlayStation => Some(Style::PlayStation),
+        Look::Nintendo => Some(Style::Nintendo),
+        Look::Xbox => None,
+    }
+}
+
+/// Logs the keys an icon has just asked for when they are others than the last time: that the prompts do follow.
+fn note_keys(keys: Style) {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    // Asked each frame for each icon on screen, so it is written only when it changes.
+    if LAST.load(Relaxed) != keys as u8 && LAST.swap(keys as u8, Relaxed) != keys as u8 {
+        tracing::info!(?keys, "prompts: the keys shown changed");
+    }
 }
 
 /// The first place that is not the one expected, if any: the four functions and the two pointers to them.
@@ -301,6 +355,29 @@ fn domain_of(caller: usize, this: usize) -> Option<(usize, usize)> {
     let traits = word(this, TRAITS_AT)?;
     let vm = word(word(traits, TRAITS_FILE_AT)?, FILE_VM_AT)?;
     Some((vm, word(traits, TRAITS_DOMAIN_AT)?))
+}
+
+/// The controls file's labels, as the prompts take them.
+fn labels_of(keys: KeyLabels) -> KeyboardLabels {
+    KeyboardLabels {
+        right_drag: keys.right_drag,
+        play: keys.play,
+        menu: keys.menu,
+        drive: keys.drive,
+        flight: keys.flight,
+    }
+}
+
+/// The fixed table's labels. Its keys do the same everywhere.
+fn fixed_labels(mouse_look: bool) -> KeyboardLabels {
+    let (play, menu) = bound_keys(mouse_look);
+    KeyboardLabels {
+        right_drag: None,
+        drive: play.clone(),
+        flight: play.clone(),
+        play,
+        menu,
+    }
 }
 
 /// The keys the prompts show for each control: the stand-in pad's (`gameinput.rs`), and with mouse look the mouse
@@ -478,5 +555,26 @@ mod tests {
             call.words[12] = len;
             assert_eq!(call.name(1), None, "{len}");
         }
+    }
+
+    #[test]
+    fn only_keyboard_prompts_change_with_context() {
+        let contexts = [
+            (KeyContext::Foot, Style::KeyCaps),
+            (KeyContext::Menu, Style::MenuKeys),
+            (KeyContext::Drive, Style::DriveKeys),
+            (KeyContext::Flight, Style::FlightKeys),
+        ];
+        for (context, keys) in contexts {
+            assert_eq!(keys_of(context), keys);
+            assert_eq!(style_of(Look::Keys, keys), Some(keys));
+            assert_eq!(style_of(Look::PlayStation, keys), Some(Style::PlayStation));
+            assert_eq!(style_of(Look::Nintendo, keys), Some(Style::Nintendo));
+            assert_eq!(style_of(Look::Xbox, keys), None);
+            // What can be picked is drawn.
+            assert!(styles(true).contains(&keys));
+        }
+        assert!(styles(false).contains(&Style::KeyCaps));
+        assert!(!styles(false).contains(&Style::MenuKeys));
     }
 }

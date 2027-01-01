@@ -26,8 +26,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use baremetal_formats::gfx;
 
 use super::{
-    Exported, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, LOOKS, Refusal, Style, census,
-    font::Fonts, icon_class, icon_number, read_icons, with_alternates,
+    Exported, GAUGE_PROBES, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PACKAGE, LOOK_PROBE,
+    LOOKS, Refusal, Style, census, font::Fonts, icon_class, icon_number, read_icons,
+    with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -143,7 +144,7 @@ fn log_choice(style: Option<Style>) {
     }
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its console pictures"),
-        Some(Style::KeyCaps | Style::MenuKeys) => {
+        Some(Style::KeyCaps | Style::MenuKeys | Style::DriveKeys | Style::FlightKeys) => {
             tracing::info!("prompts: the title loads the icon movie with key caps")
         }
         Some(Style::PlayStation) => {
@@ -481,10 +482,12 @@ fn redrawn(
             });
             drop(kept);
             match style {
-                Style::KeyCaps | Style::MenuKeys => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
-                ),
+                Style::KeyCaps | Style::MenuKeys | Style::DriveKeys | Style::FlightKeys => {
+                    tracing::info!(
+                        bytes = redrawn.len(),
+                        "prompts: key caps drawn into the icon movie"
+                    );
+                }
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
@@ -737,6 +740,8 @@ fn look_index(style: Option<Style>) -> usize {
         Some(Style::PlayStation) => 2,
         Some(Style::Nintendo) => 3,
         Some(Style::MenuKeys) => 4,
+        Some(Style::DriveKeys) => 5,
+        Some(Style::FlightKeys) => 6,
     }
 }
 
@@ -756,12 +761,53 @@ fn live_names() -> &'static [Box<[u8]>] {
     })
 }
 
+/// When each of the hotwire's icons but the right gauge last asked for its
+/// look ([`GAUGE_PROBES`]), in milliseconds; 0 never. The four ask in any
+/// order, so the others are remembered for a few frames, not for the run.
+///
+/// The right gauge with the three others is the hotwire's, whose key is the
+/// spin key. Alone it is a stick to be turned by hand, which the drag key does.
+#[derive(Default)]
+struct GaugeGroup {
+    seen: [AtomicU64; GAUGE_PROBES.len() - 1],
+}
+
+/// How long after its last question an icon counts as still on screen.
+const GAUGE_SEEN_MS: u64 = 250;
+
+impl GaugeGroup {
+    /// The look of the icon at `index` of [`GAUGE_PROBES`], asked at `now`,
+    /// when the look picked is `style`. The on-foot look has the drag key on
+    /// the right gauge and the driving look the spin key, whatever the seat.
+    fn select(&self, index: usize, style: Option<Style>, now: u64) -> Option<Style> {
+        if let Some(slot) = self.seen.get(index) {
+            slot.store(now, Ordering::Relaxed);
+            return style;
+        }
+        if !matches!(
+            style,
+            Some(Style::KeyCaps | Style::DriveKeys | Style::FlightKeys | Style::MenuKeys)
+        ) {
+            return style;
+        }
+        let paired = self.seen.iter().all(|slot| {
+            let at = slot.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) <= GAUGE_SEEN_MS
+        });
+        Some(if paired {
+            Style::DriveKeys
+        } else {
+            Style::KeyCaps
+        })
+    }
+}
+
 /// Whether [`on_class_lookup`] may answer for the class `name`: one of the
 /// title's icons, or a question of our live icons. For any other the host
 /// need not work out the rest of the lookup.
 #[must_use]
 pub fn answers(name: &[u8]) -> bool {
-    name == LOOK_PROBE || name.starts_with(ICON_CLASS)
+    name.starts_with(LOOK_PACKAGE) || name.starts_with(ICON_CLASS)
 }
 
 /// The class to look up in place of `name`: an icon class of the title's
@@ -771,6 +817,20 @@ pub fn answers(name: &[u8]) -> bool {
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
+    }
+    if name.starts_with(LOOK_PACKAGE) {
+        let index = GAUGE_PROBES.iter().position(|(_, probe)| *probe == name)?;
+        static GROUP: OnceLock<GaugeGroup> = OnceLock::new();
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+            + 1;
+        let style = GROUP
+            .get_or_init(GaugeGroup::default)
+            .select(index, pick(), now);
+        return Some(LOOK_MARKERS[look_index(style)]);
     }
     name.strip_prefix(ICON_CLASS)?;
     census::icon_looked_up(name);
@@ -1057,13 +1117,17 @@ mod tests {
                         Style::KeyCaps,
                         Style::PlayStation,
                         Style::Nintendo,
-                        Style::MenuKeys
+                        Style::MenuKeys,
+                        Style::DriveKeys,
+                        Style::FlightKeys
                     ],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
                         3 => Some(Style::Nintendo),
                         4 => Some(Style::MenuKeys),
+                        5 => Some(Style::DriveKeys),
+                        6 => Some(Style::FlightKeys),
                         _ => None,
                     }),
                 })
@@ -1184,6 +1248,8 @@ mod tests {
             (Some(Style::PlayStation), 2),
             (Some(Style::Nintendo), 3),
             (Some(Style::MenuKeys), 4),
+            (Some(Style::DriveKeys), 5),
+            (Some(Style::FlightKeys), 6),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);
@@ -1194,6 +1260,16 @@ mod tests {
             );
             assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[marker]));
         }
+
+        // The right gauge asks with a name of its own: alone it shows the drag key's look, with the
+        // hotwire's three others the spin key's.
+        want(Some(Style::FlightKeys));
+        assert_eq!(redirected(b"wm_look.GaugeR"), Some(LOOK_MARKERS[1]));
+        for probe in [b"wm_look.ArrowL", b"wm_look.GaugeL", b"wm_look.ArrowR"] {
+            assert_eq!(redirected(probe), Some(LOOK_MARKERS[6]));
+        }
+        assert_eq!(redirected(b"wm_look.GaugeR"), Some(LOOK_MARKERS[5]));
+        assert_eq!(redirected(b"wm_look.Gauge"), None);
 
         // An unsupported original ABC must preserve stock controller art
         // rather than falling back to a keyboard-drawn snapshot.
@@ -1219,6 +1295,23 @@ mod tests {
             ),
             own
         );
+    }
+
+    #[test]
+    fn single_gauge_recovers_after_paired_sticks() {
+        let group = super::GaugeGroup::default();
+        let drag = Some(Style::KeyCaps);
+        let spin = Some(Style::DriveKeys);
+        assert_eq!(group.select(3, spin, 1), drag);
+        group.select(0, drag, 2);
+        group.select(2, drag, 3);
+        assert_eq!(group.select(3, drag, 4), drag);
+        group.select(1, drag, 5);
+        assert_eq!(group.select(3, drag, 45), spin);
+        for pad in [None, Some(Style::PlayStation), Some(Style::Nintendo)] {
+            assert_eq!(group.select(3, pad, 46), pad);
+        }
+        assert_eq!(group.select(3, spin, 300), drag);
     }
 
     /// `title_like` with one more tag (a background colour) at its start.
@@ -1252,7 +1345,7 @@ mod tests {
             backs.map(|(depth, (_, shapes))| super::super::fixtures::place(depth, shapes[0]));
         parts.sprites.push((100, places.collect()));
         let fonts = std::cell::OnceCell::new();
-        let styles = [Style::KeyCaps, Style::MenuKeys];
+        let styles = [Style::KeyCaps, Style::DriveKeys];
         let looks = super::redrawn_looks(&parts.movie(), &styles, &fonts);
         assert_eq!(looks.map(|looks| looks.len()), Some(0));
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
@@ -1269,7 +1362,7 @@ mod tests {
     #[test]
     fn only_icons_and_the_live_icons_questions_are_answered_for() {
         let icon = [ICON_CLASS, b"30"].concat();
-        for name in [icon.as_slice(), LOOK_PROBE] {
+        for name in [icon.as_slice(), LOOK_PROBE, b"wm_look.GaugeR"] {
             assert!(super::answers(name));
         }
         for name in [b"".as_slice(), b"flash.display.Sprite", b"wm_live.LiveIcon"] {
