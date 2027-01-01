@@ -64,6 +64,8 @@ struct Counts {
     /// Times the stick got the mouse because no camera asked.
     gave_up: u64,
     asks: u64,
+    /// Cameras the title asked for whose block could not be written.
+    refused: u64,
     /// The hand's travel, and where it went: to the camera; to the stick, with what had waited for a camera until then;
     /// to a menu, the map or a wheel; nowhere.
     moved: f64,
@@ -86,6 +88,7 @@ impl Counts {
             unanswered = self.unanswered,
             gave_up = self.gave_up,
             asks = self.asks,
+            refused = self.refused,
             moved = self.moved.round() as u64,
             turned = self.turned.round() as u64,
             stick = self.stick.round() as u64,
@@ -201,6 +204,11 @@ pub struct Turn {
 /// hand-out, if any.
 pub fn asked(block: usize, title_ms: u32) -> Option<Turn> {
     asked_at(block, title_ms, super::now())
+}
+
+/// The title asked for a camera that the host cannot turn. It does not count as an ask.
+pub fn refused() {
+    camera().counts.refused += 1;
 }
 
 pub(super) fn asked_at(block: usize, title_ms: u32, now: u64) -> Option<Turn> {

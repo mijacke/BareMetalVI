@@ -3,8 +3,9 @@
 //! its last step, with the stick at rest, it calls a method of one of two objects by pointer. A host function
 //! stands in for both methods: called from that one place (the return address on the title's stack says so), it
 //! adds the mouse's travel to the block, whose address is in `rsi` there, and answers "yes" so that the title
-//! marks the block as looked with from the new values. The block's address is the title's, so the block is read and
-//! written by the kernel, which refuses an address that is not there where a plain access would end the program.
+//! marks the block as looked with from the new values. The block's address is the title's, so it is checked to be
+//! writable memory first, and read and written by the kernel, which refuses an address that is not there where a
+//! plain access would end the program.
 //!
 //! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
@@ -15,9 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use baremetal_core::switches::CONTROLS_FILE;
-use baremetal_hle::modules::gameinput;
+use baremetal_hle::modules::gameinput::{self, camera::Turn};
 use baremetal_loader::native::NativeImage;
 use baremetal_loader::resolution::{Patched, Place, matches};
+use baremetal_platform::mem::{self, Protect};
 use baremetal_rt::{Cpu, Lifted, is_lifted, replace};
 
 use crate::title_controls::BASE;
@@ -130,16 +132,9 @@ unsafe extern "C" fn look_method<const I: usize>(c: *mut Cpu) {
         (ret, block)
     };
     let base = BASE.load(Ordering::Relaxed);
-    if ret.wrapping_sub(base as u64) != LOOK_RETURN
-        || !ptr_ok(block)
-        || REFUSED.load(Ordering::Relaxed)
-    {
+    if ret.wrapping_sub(base as u64) != LOOK_RETURN || !ptr_ok(block) {
         return;
     }
-    let Some(bytes) = read_block(block) else {
-        refused(block);
-        return;
-    };
     static SEEN: AtomicBool = AtomicBool::new(false);
     if !SEEN.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -149,13 +144,22 @@ unsafe extern "C" fn look_method<const I: usize>(c: *mut Cpu) {
     }
     // SAFETY: the title's clock, inside the mapped image ([`camera_unknown`]).
     let now_ms = unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() };
-    let Some(turn) = gameinput::camera::asked(block as usize, now_ms) else {
-        return;
+    let asked = || gameinput::camera::asked(block as usize, now_ms);
+    let turn = match turn_camera(block, now_ms, asked) {
+        Ok(Some(turn)) => turn,
+        Ok(None) => return,
+        Err(Refused) => {
+            gameinput::camera::refused();
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    "controls: a look block is not in writable memory; the mouse does not turn that camera"
+                );
+            }
+            return;
+        }
     };
-    if !write_block(block, turned(bytes, turn, now_ms)) {
-        refused(block);
-        return;
-    }
     static TURNED: AtomicBool = AtomicBool::new(false);
     if !TURNED.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -171,17 +175,43 @@ unsafe extern "C" fn look_method<const I: usize>(c: *mut Cpu) {
     unsafe { (*c).r[0] = ((*c).r[0] & !0xff) | 1 };
 }
 
-/// A look block could not be read or written: no camera asks for the mouse from then on, so it is the right stick's.
-static REFUSED: AtomicBool = AtomicBool::new(false);
+/// A look block that is not, or not whole, in memory that can be written.
+#[derive(Debug, PartialEq)]
+struct Refused;
 
-fn refused(block: u64) {
-    if !REFUSED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            target: LOG_TARGET,
-            block = format_args!("{block:#x}"),
-            "controls: a look block is not in writable memory; the mouse is the right stick from now on"
-        );
+/// Turns the camera whose look block is at the title's address `block` by what `asked` hands out, if anything. For a
+/// refused block `asked` is not called, so the mouse goes to the right stick if no other camera asks.
+fn turn_camera(
+    block: u64,
+    now_ms: u32,
+    asked: impl FnOnce() -> Option<Turn>,
+) -> Result<Option<Turn>, Refused> {
+    if !writable(block, BLOCK_LEN) {
+        return Err(Refused);
     }
+    let bytes = read_block(block).ok_or(Refused)?;
+    let Some(turn) = asked() else {
+        return Ok(None);
+    };
+    // The memory can have gone since it was checked, so the write can be refused too.
+    if write_block(block, turned(bytes, turn, now_ms)) {
+        Ok(Some(turn))
+    } else {
+        Err(Refused)
+    }
+}
+
+/// Whether all of the `len` bytes at `at` are mapped readable and writable now.
+fn writable(at: u64, len: usize) -> bool {
+    let wanted = Protect::READ_WRITE.0;
+    let (mut at, end) = (at as usize, at as usize + len);
+    while at < end {
+        match mem::query(at) {
+            Some(region) if region.protect.0 & wanted == wanted => at = region.base + region.len,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The look block at the title's address `at`, if it can be read.
@@ -228,11 +258,7 @@ fn safe_write(at: u64, bytes: &[u8]) -> bool {
 
 /// The look block `bytes` with `turn` added to its heading (+0) and pitch (+4), each scaled by the block's own zoom
 /// factor (+0x30, +0x34), and marked as a stick that moved does: +0x8c, and the time `now_ms` at +0x90.
-fn turned(
-    mut bytes: [u8; BLOCK_LEN],
-    turn: gameinput::camera::Turn,
-    now_ms: u32,
-) -> [u8; BLOCK_LEN] {
+fn turned(mut bytes: [u8; BLOCK_LEN], turn: Turn, now_ms: u32) -> [u8; BLOCK_LEN] {
     let float = |bytes: &[u8; BLOCK_LEN], at: usize| {
         f32::from_le_bytes(std::array::from_fn(|i| bytes[at + i]))
     };
@@ -261,8 +287,6 @@ fn turned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baremetal_hle::modules::gameinput::camera::Turn;
-    use baremetal_platform::mem::{self, Protect};
 
     fn float(block: &[u8; BLOCK_LEN], at: usize) -> f32 {
         f32::from_le_bytes(block[at..at + 4].try_into().unwrap())
@@ -322,14 +346,19 @@ mod tests {
         }
     }
 
-    /// An address of the title's that is not there is refused, and the program goes on.
+    /// An address of the title's that cannot be written is refused whole, and the program goes on.
     #[test]
     fn a_look_block_that_is_not_writable_memory_is_refused() {
         let page = mem::page_size();
         // SAFETY: a fresh allocation, which only this test touches.
         let at = unsafe { mem::alloc(None, 2 * page, Protect::READ_WRITE) }.unwrap();
+        // SAFETY: the allocation's second page, which nothing else uses.
+        let second = |protect| unsafe {
+            mem::protect((at as usize + page) as *mut u8, page, protect).unwrap();
+        };
+        // Across the two pages: heading and pitch in the first, the rest in the second.
         let block = (at as usize + page - 0x40) as u64;
-        // SAFETY: inside the allocation, which is zeroes.
+        // SAFETY: inside the allocation.
         unsafe { (block as *mut u8).write_bytes(7, BLOCK_LEN) };
         let turn = Turn {
             dx: 100.0,
@@ -337,26 +366,35 @@ mod tests {
             speed: 1.0,
             invert_y: false,
         };
-        let bytes = read_block(block).expect("mapped, across two pages");
-        assert!(write_block(block, turned(bytes, turn, 5)));
+        let before = read_block(block).unwrap();
+        assert_eq!(turn_camera(block, 5, || None), Ok(None));
+        assert_eq!(read_block(block).unwrap(), before);
+        assert_eq!(turn_camera(block, 5, || Some(turn)), Ok(Some(turn)));
         let after = read_block(block).unwrap();
-        assert_eq!(after, turned(bytes, turn, 5));
+        assert_eq!(after, turned(before, turn, 5));
         assert_eq!(after[8..0x8c], [7; 0x84], "the rest is the title's own");
 
-        // Its second half read-only, then gone.
-        // SAFETY: the allocation's second page, which nothing else uses.
-        unsafe { mem::protect((at as usize + page) as *mut u8, page, Protect::READ) }.unwrap();
-        assert!(read_block(block).is_some());
-        assert!(!write_block(block, after));
-        // SAFETY: as above.
-        unsafe { mem::protect((at as usize + page) as *mut u8, page, Protect::NO_ACCESS) }.unwrap();
-        assert_eq!(read_block(block), None);
-        assert!(!write_block(block, after));
+        // Half of it read-only, then half of it gone: nothing is asked for, and the other half stays as it is.
+        let unasked = || -> Option<Turn> { panic!("no camera may ask for the mouse") };
+        second(Protect::READ);
+        assert_eq!(turn_camera(block, 6, unasked), Err(Refused));
+        assert_eq!(read_block(block).unwrap(), after);
+        second(Protect::NO_ACCESS);
+        assert_eq!(turn_camera(block, 6, unasked), Err(Refused));
+        // Read-only, or gone, only after the check: the kernel refuses the write.
+        for protect in [Protect::READ, Protect::NO_ACCESS] {
+            second(Protect::READ_WRITE);
+            let gone_meanwhile = || {
+                second(protect);
+                Some(turn)
+            };
+            assert_eq!(turn_camera(block, 7, gone_meanwhile), Err(Refused));
+        }
         // SAFETY: the whole allocation, no longer used.
         unsafe { mem::release(at, 2 * page) }.unwrap();
         // Low addresses are never mapped.
         assert!(ptr_ok(0x1_0000));
-        assert_eq!(read_block(0x1_0000), None);
+        assert_eq!(turn_camera(0x1_0000, 8, unasked), Err(Refused));
         assert!(!write_block(0x1_0000, after));
     }
 }
