@@ -54,7 +54,7 @@ impl Default for Title {
     }
 }
 
-const MOUSE_LEFT: u8 = 0x01;
+pub(super) const MOUSE_LEFT: u8 = 0x01;
 const MOUSE_RIGHT: u8 = 0x02;
 const MOUSE_MIDDLE: u8 = 0x04;
 const F5: u8 = 0x74;
@@ -138,9 +138,68 @@ const MAP_PAN_PAY: f32 = 0.35;
 const FLY_RANGE: f32 = 150.0;
 const FLY_RETURN: f32 = 350_000.0;
 
+/// Which of the layout's sets of keys holds now: each gives its own labels to the prompts ([`super::labels`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Context {
+    #[default]
+    Foot,
+    /// The front end, the pause menu and the map.
+    Menu,
+    /// At the wheel of a car, boat or bike.
+    Drive,
+    /// In the pilot's seat.
+    Flight,
+}
+
+/// The keys a vehicle takes from their on-foot actions. The prompts leave them out of the on-foot labels too.
+pub(super) fn claimed_keys(map: &Bindings, driving: bool, flying: bool) -> Vec<u8> {
+    let mut claimed: Vec<u8> = Vec::new();
+    let claim = |claimed: &mut Vec<u8>, actions: &[&str]| {
+        for action in actions {
+            claimed.extend_from_slice(map.keys(action));
+        }
+    };
+    if flying {
+        claim(
+            &mut claimed,
+            &[
+                "flight_throttle_up",
+                "flight_throttle_down",
+                "flight_yaw_left",
+                "flight_yaw_right",
+                "flight_pitch_down",
+                "flight_pitch_up",
+                "flight_roll_left",
+                "flight_roll_right",
+                "flight_fire",
+                "flight_gear",
+            ],
+        );
+    } else if driving {
+        claim(
+            &mut claimed,
+            &[
+                "handbrake",
+                "horn",
+                "radio_wheel",
+                "headlights",
+                "drive_gas",
+                "drive_brake",
+                "drive_left",
+                "drive_right",
+            ],
+        );
+        claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
+    }
+    claimed
+}
+
 /// What a poll asks of the mouse look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
+    /// The keys that hold now, for the prompts.
+    pub context: Context,
     /// The camera does not turn: the mouse is on the wheel, a stick or the map.
     pub paused: bool,
     /// The camera's speed, over the settings menu's.
@@ -225,13 +284,29 @@ impl Play {
             .filter(|vk| !self.last.contains(vk))
             .collect();
         self.last = down.to_vec();
-        self.apply_pressed(pad, down, &pressed, title, motion, now)
+        self.step(pad, down, &pressed, title, motion, now)
     }
 
     /// The pad from the keys and mouse buttons `down`, the mouse's travel `motion` since the last poll, and `pad`
     /// as the mouse left it (the look's right stick; the scroll wheel as d-pad left / right). `pressed` are those
     /// of `down` that just went down: a key that does something once does it each time it is named there.
+    /// The prompts are told which keys hold from now on ([`super::labels::key_context`]).
     pub(super) fn apply_pressed(
+        &mut self,
+        pad: PadState,
+        down: &[u8],
+        pressed: &[u8],
+        title: Title,
+        motion: (f32, f32),
+        now: u64,
+    ) -> (PadState, Look) {
+        let (pad, look) = self.step(pad, down, pressed, title, motion, now);
+        super::labels::set_key_context(look.context);
+        (pad, look)
+    }
+
+    /// [`Self::apply_pressed`], telling nobody.
+    fn step(
         &mut self,
         mut pad: PadState,
         down: &[u8],
@@ -283,6 +358,15 @@ impl Play {
         let driving = title.driving && !self.on_foot_keys && map.option("keyboard_driving") != 0.0;
         let tab = modes && held("weapon_wheel");
         let mut look = Look {
+            context: if title.map || !title.playing {
+                Context::Menu
+            } else if flying {
+                Context::Flight
+            } else if driving && !tab {
+                Context::Drive
+            } else {
+                Context::Foot
+            },
             paused: false,
             speed: map.option("sensitivity"),
             zoom: 1.0,
@@ -384,44 +468,7 @@ impl Play {
         }
 
         // The keys a mode takes from their on-foot actions.
-        let mut claimed: Vec<u8> = Vec::new();
-        let claim = |claimed: &mut Vec<u8>, actions: &[&str]| {
-            for action in actions {
-                claimed.extend_from_slice(map.keys(action));
-            }
-        };
-        if flying {
-            claim(
-                &mut claimed,
-                &[
-                    "flight_throttle_up",
-                    "flight_throttle_down",
-                    "flight_yaw_left",
-                    "flight_yaw_right",
-                    "flight_pitch_down",
-                    "flight_pitch_up",
-                    "flight_roll_left",
-                    "flight_roll_right",
-                    "flight_fire",
-                    "flight_gear",
-                ],
-            );
-        } else if driving && !tab {
-            claim(
-                &mut claimed,
-                &[
-                    "handbrake",
-                    "horn",
-                    "radio_wheel",
-                    "headlights",
-                    "drive_gas",
-                    "drive_brake",
-                    "drive_left",
-                    "drive_right",
-                ],
-            );
-            claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
-        }
+        let claimed = claimed_keys(map, driving && !tab, flying);
 
         let mut buttons = 0;
         for &(action, bits) in BUTTONS {
@@ -855,6 +902,38 @@ mod tests {
             (1.0, 1.0, 1.0, LEFT_STICK)
         );
         assert!(!look.paused);
+    }
+
+    #[test]
+    fn labels_follow_the_active_layout() {
+        let mut play = pc();
+        let mut context = |keys: &[u8], title| {
+            play.apply(PadState::default(), keys, title, (0.0, 0.0), 0)
+                .1
+                .context
+        };
+        assert_eq!(context(&[], FOOT), Context::Foot);
+        assert_eq!(context(&[], WHEEL), Context::Drive);
+        assert_eq!(context(&[9], WHEEL), Context::Foot);
+        assert_eq!(context(&[], Title { map: true, ..WHEEL }), Context::Menu);
+        let menu = Title {
+            playing: false,
+            ..WHEEL
+        };
+        assert_eq!(context(&[], menu), Context::Menu);
+        assert_eq!(context(&[], PILOT), Context::Flight);
+        assert_eq!(context(&[F5], WHEEL), Context::Foot);
+        assert_eq!(context(&[], PILOT), Context::Foot);
+        assert_eq!(context(&[F5], WHEEL), Context::Drive);
+        assert_eq!(context(&[], FOOT), Context::Foot);
+        // The classic layout, and the pc one without its modes, have one set of keys.
+        for text in ["", "layout = pc\ntitle_modes = 0"] {
+            let mut play = Play::with(Bindings::parse(text));
+            for title in [FOOT, WHEEL, PILOT, MAP, menu] {
+                let (_, look) = play.apply(PadState::default(), &[], title, (0.0, 0.0), 0);
+                assert_eq!(look.context, Context::Foot);
+            }
+        }
     }
 
     #[test]

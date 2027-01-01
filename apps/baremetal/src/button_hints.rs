@@ -108,6 +108,7 @@ pub unsafe fn install(base: usize, size: usize) -> Result<()> {
     crate::mac_layout::use_letters();
     // The controls file's keys where there is one, else the fixed table's.
     let (play, menu) = baremetal_hle::modules::gameinput::bound_keys()
+        .map(|keys| (keys.play, keys.menu))
         .unwrap_or_else(|| bound_keys(baremetal_hle::modules::gameinput::mouse_look_on()));
     prompts::use_bound_keys(play, menu);
     if let Some(spin) = baremetal_hle::modules::gameinput::spin_key() {
