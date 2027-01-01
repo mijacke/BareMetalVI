@@ -47,19 +47,18 @@ impl Layout {
             .find(|layout| layout.name().eq_ignore_ascii_case(name))
     }
 
-    /// The layout `text` names in its last `layout` line; classic without one.
-    pub(super) fn of(text: &str) -> Layout {
+    /// The layout `text` names in its last `layout` line with a word that is known.
+    pub(super) fn of(text: &str) -> Option<Layout> {
         text.trim_start_matches('\u{feff}')
             .lines()
             .rev()
             .filter_map(|line| statement(line).split_once('='))
             .filter(|(name, _)| name.trim().eq_ignore_ascii_case("layout"))
             .find_map(|(_, value)| Layout::named(value.trim()))
-            .unwrap_or_default()
     }
 }
 
-/// The layout of a file that the program writes, and the keys that hold when the file cannot be read.
+/// The layout of a file that the program writes. It holds at the start, when the file names none or cannot be read.
 const NEW: Layout = Layout::Pc;
 
 /// A line of the player's file without its comment: what follows a `;`, or a `#` as in the launcher's settings.
@@ -67,10 +66,10 @@ fn statement(line: &str) -> &str {
     line.split([';', '#']).next().unwrap_or_default().trim()
 }
 
-/// A word of the file as the log may show it. The path may lead to any file, whose words are not for the log.
+/// A word of the file as the log may show it. The path may lead to any file, whose text is not for the log.
 fn shown(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    if !word.is_empty() && word.len() <= 24 && word.chars().all(plain) {
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ');
+    if !word.is_empty() && word.chars().count() <= 24 && word.chars().all(plain) {
         format!("'{word}'")
     } else {
         "(not shown)".to_owned()
@@ -221,15 +220,16 @@ impl Default for Bindings {
 }
 
 impl Bindings {
-    /// The defaults with `text`'s lines over them.
+    /// The defaults with `text`'s lines over them; classic if it names no layout.
     pub(super) fn parse(text: &str) -> Self {
-        Self::read(text).0
+        Self::read(text, Layout::default()).0
     }
 
-    /// As [`Self::parse`], with what it did not understand: the line's number, and what is wrong there.
-    fn read(text: &str) -> (Self, Vec<(usize, String)>) {
+    /// As [`Self::parse`], but the layout stays `held` if `text` names none that is known. Also tells what was not
+    /// understood: the line's number, and what is wrong there.
+    fn read(text: &str, held: Layout) -> (Self, Vec<(usize, String)>) {
         let mut mistakes = Vec::new();
-        let layout = Layout::of(text);
+        let layout = Layout::of(text).unwrap_or(held);
         let mut keys: HashMap<_, _> = lines_of(layout.defaults())
             .filter(|(name, _)| !name.starts_with("pad_") && !is_option(name))
             .map(|(name, list)| (name, codes(list)))
@@ -257,7 +257,11 @@ impl Bindings {
             let none = value.eq_ignore_ascii_case("none");
             if name == "layout" {
                 if Layout::named(value).is_none() {
-                    wrong(format!("unknown layout {}", shown(value)));
+                    let what = match value {
+                        "" => "no layout is named".to_owned(),
+                        word => format!("unknown layout {}", shown(word)),
+                    };
+                    wrong(format!("{what}, the {} layout stays", layout.name()));
                 }
             } else if let Some(index) = name.strip_prefix("pad_").and_then(button) {
                 if none {
@@ -284,7 +288,9 @@ impl Bindings {
                     Ok(v) if v.is_finite() => {
                         options.insert(option, v);
                     }
-                    _ => wrong(format!("the value of '{option}' is not a number")),
+                    _ => wrong(format!(
+                        "the value of '{option}' is not a number: write it like 1.5, with a point"
+                    )),
                 }
             } else {
                 wrong(format!("unknown name {}", shown(&name)));
@@ -332,16 +338,18 @@ impl Bindings {
             "; BareMetalVI controls. An edit is taken up while the game runs.\n\
              ; Letters and digits name a key's place on a US keyboard, so the same keys work on every layout.\n\
              ; layout: pc (the keys of a PC game: the mouse aims and shoots, and there are keys for driving and\n\
-             ; flying) or classic (the keys BareMetalVI has always had). The lines below show the {0} layout's\n\
-             ; keys: remove the ';' in front of one to change it. What follows a ';' or a '#' is a comment.\n\
-             ; What is not understood changes nothing, and the log names the number of its line.\n\
+             ; flying) or classic (the keys BareMetalVI has always had). Without one of these two words the layout\n\
+             ; stays as it is; at the start of the game it is pc.\n\
+             ; The lines below show the {0} layout's keys: remove the ';' in front of one to change it. What follows\n\
+             ; a ';' or a '#' is a comment. What is not understood is passed over, and the log names its line.\n\
              ; Keys: letters, digits, NUM0-NUM9, NUMADD, NUMSUBTRACT, F1-F12, SPACE, SHIFT, CTRL, ALT, TAB, ENTER,\n\
              ; ESC, BACKSPACE, DELETE, CAPSLOCK, UP, DOWN, LEFT, RIGHT, HOME, END, PAGEUP, PAGEDOWN, MOUSE1-MOUSE5.\n\
-             ; Several: F, E. Unbind: none. Fixed in the pc layout: 1 to 8 pick a weapon, [ and ] set the mouse's\n\
-             ; speed, and F5 turns the on-foot keys on in a vehicle.\n\
+             ; Several: F, E. Unbind: none. Numbers have a point: 1.5.\n\
+             ; Fixed in the pc layout: 1 to 8 pick a weapon, [ and ] set the mouse's speed, and F5 turns the on-foot\n\
+             ; keys on in a vehicle. F6 and F12 let the mouse go and take it again.\n\
              ; Each action presses a button of the pad: sprint A, reload and cancel B, jump X, enter_vehicle Y,\n\
-             ; crouch L3, look_behind R3, weapon_wheel LB, cover RB. On foot the game jumps with A, hits with X,\n\
-             ; sprints with L3 and crouches with B.\n\
+             ; crouch L3, look_behind R3, weapon_wheel LB, cover RB. So on foot the key to jump is the one of\n\
+             ; sprint, to hit that of jump, to run that of crouch, and to crouch that of reload.\n\
              ; layout_letters: 1 shows the letters of the Mac's keyboard layout on the screen, 0 those of a US\n\
              ; keyboard. The digits stay as they are.\n\n\
              layout = {0}\n\n",
@@ -410,6 +418,7 @@ fn read_plain(path: &Path) -> io::Result<String> {
 
 /// The one folder where the program makes the file by itself: its data folder (`BAREMETAL_DATA_DIR`, else the
 /// config's, else the user's), which holds what the player keeps. The cache folder may be deleted at any time.
+/// The data folder itself is made if it is missing, as the run does for the saves.
 fn support_folder() -> Result<PathBuf, String> {
     baremetal_core::Config::load()
         .and_then(|config| config.data_subdir(""))
@@ -417,7 +426,7 @@ fn support_folder() -> Result<PathBuf, String> {
 }
 
 /// Writes the first text to `path`, where nothing is: only directly in the folder `support`, both without links,
-/// and no folder is made. Never over what is there, and never through a link that leads nowhere.
+/// and it makes no folder. Never over what is there, and never through a link that leads nowhere.
 fn make(path: &Path, support: &Path) -> Result<(), String> {
     let said = |e: io::Error| e.to_string();
     let name = path.file_name().ok_or("the path names no file")?;
@@ -456,11 +465,12 @@ fn is_news(what: &str) -> bool {
     news
 }
 
-/// The bindings of the file's `text`, with a word in the log on each line that says nothing known.
-fn taken_up(path: &Path, text: &str) -> Bindings {
+/// The bindings of the file's `text` over the layout `held`, with a word in the log on each line that says nothing
+/// known.
+fn taken_up(path: &Path, text: &str, held: Layout) -> Bindings {
     /// More lines than these are only counted.
     const MOST_TOLD: usize = 20;
-    let (bindings, mistakes) = Bindings::read(text);
+    let (bindings, mistakes) = Bindings::read(text, held);
     if is_news(text) {
         let (layout, count) = (bindings.layout.name(), mistakes.len());
         tracing::info!(path = %path.display(), layout, mistakes = count, "controls: read");
@@ -476,6 +486,8 @@ pub(super) struct Watcher {
     path: Option<PathBuf>,
     last_check: std::time::Instant,
     last_modified: Option<std::time::SystemTime>,
+    /// The layout in force, which an edit without a known one leaves.
+    layout: Layout,
 }
 
 impl Default for Watcher {
@@ -490,10 +502,16 @@ impl Watcher {
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
+        // As `load` has it.
+        let layout = path
+            .as_ref()
+            .and_then(|p| Layout::of(&read_plain(p).ok()?))
+            .unwrap_or(NEW);
         Self {
             path,
             last_check: std::time::Instant::now(),
             last_modified,
+            layout,
         }
     }
 
@@ -514,7 +532,9 @@ impl Watcher {
         match read_plain(path) {
             Ok(text) => {
                 tracing::info!(path = %path.display(), "controls: reloaded after edit");
-                Some(taken_up(path, &text))
+                let bindings = taken_up(path, &text, self.layout);
+                self.layout = bindings.layout;
+                Some(bindings)
             }
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "controls: the edit was not read");
@@ -535,7 +555,7 @@ pub(super) fn load() -> Bindings {
 /// [`load`] for a path. Where there is no file to read, the keys of a new one hold, whether it can be made or not.
 fn load_from(path: &Path, support: impl FnOnce() -> Result<PathBuf, String>) -> Bindings {
     let error = match read_plain(path) {
-        Ok(text) => return taken_up(path, &text),
+        Ok(text) => return taken_up(path, &text, NEW),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             match support().and_then(|folder| make(path, &folder)) {
                 Ok(()) => {
@@ -660,7 +680,7 @@ fn a_new_file_is_plain_english_and_offers_only_what_works() {
         .filter(|line| line.contains(" = "))
         .map(|line| format!("{}\n", line.trim_start_matches("; ")))
         .collect();
-    let (read, mistakes) = Bindings::read(&offered);
+    let (read, mistakes) = Bindings::read(&offered, Layout::Pc);
     assert!(mistakes.is_empty(), "{mistakes:?}");
     for (action, list) in actions(Layout::Pc) {
         assert_eq!(read.keys(action), codes(list), "{action}");
@@ -671,7 +691,7 @@ fn a_new_file_is_plain_english_and_offers_only_what_works() {
 fn the_layouts_name_only_keys_that_exist_and_letters_and_digits_go_by_place() {
     for layout in [Layout::Classic, Layout::Pc] {
         let text = format!("layout = {}\n{}", layout.name(), layout.defaults());
-        assert_eq!(Bindings::read(&text).1, []);
+        assert_eq!(Bindings::read(&text, layout).1, []);
     }
     for key in (b'A'..=b'Z').chain(b'0'..=b'9') {
         assert_eq!(key_code(&char::from(key).to_string()), Some(key));
@@ -681,23 +701,26 @@ fn the_layouts_name_only_keys_that_exist_and_letters_and_digits_go_by_place() {
 #[test]
 fn a_line_that_is_not_understood_is_told_with_its_number() {
     let text = "; mine\nlayout = typo\nsprnt = F\n\njump = F, TYPO\ncover = none\nmenu =\nwalk_scale = fast\n\
-                pad_a = Q\npad_z = A\nI like cars\nlayout = pc # again\njump\u{e1} = F\nsprint = two words\n";
-    let (read, mistakes) = Bindings::read(text);
+                pad_a = Q\npad_z = A\nI like cars\nlayout = pc # again\nme@home = F\nsprint = two words\n";
+    let (read, mistakes) = Bindings::read(text, Layout::Classic);
     let told: Vec<(usize, &str)> = mistakes.iter().map(|m| (m.0, m.1.as_str())).collect();
     assert_eq!(
         told,
         [
-            (2, "unknown layout 'typo'"),
+            (2, "unknown layout 'typo', the pc layout stays"),
             (3, "unknown name 'sprnt'"),
             (5, "unknown key 'TYPO' for 'jump'"),
             (7, "no key for 'menu': write none to unbind it"),
-            (8, "the value of 'walk_scale' is not a number"),
+            (
+                8,
+                "the value of 'walk_scale' is not a number: write it like 1.5, with a point"
+            ),
             (9, "unknown pad button 'Q'"),
             (10, "unknown name 'pad_z'"),
             (11, "no '=' between a name and its value"),
             // What is no plain word stays out of the log.
             (13, "unknown name (not shown)"),
-            (14, "unknown key (not shown) for 'sprint'"),
+            (14, "unknown key 'two words' for 'sprint'"),
         ]
     );
     // The rest of the file holds, and a line with a mistake leaves what was there.
@@ -715,6 +738,7 @@ fn a_line_that_is_not_understood_is_told_with_its_number() {
 fn either_sign_starts_a_comment_and_a_byte_order_mark_hides_no_layout() {
     let (read, mistakes) = Bindings::read(
         "\u{feff}layout = pc\n# a word\njump = X # was B\nsensitivity = 2 ; faster\n",
+        Layout::Classic,
     );
     assert_eq!(mistakes, []);
     assert_eq!(read.layout, Layout::Pc);
@@ -887,6 +911,58 @@ fn an_edit_is_taken_up_and_one_that_cannot_be_read_leaves_the_keys() {
     assert!(look().is_none());
     std::fs::create_dir(&file).unwrap();
     assert!(look().is_none());
+}
+
+/// At the start that is the pc layout, in play the one the player has.
+#[test]
+fn a_layout_that_is_not_known_leaves_the_one_that_holds() {
+    let (_root, data, file) = folders();
+    let write = |text: &str| std::fs::write(&file, text).unwrap();
+    let edit = |watcher: &mut Watcher, text: &str| {
+        write(text);
+        watcher.last_check -= std::time::Duration::from_secs(1);
+        watcher.last_modified = None;
+        watcher.poll().unwrap().layout
+    };
+    for word in ["pc1", "pcc", "pc x", "pc-old", "other", "", "; pc"] {
+        let text = format!("jump = Q\nlayout = {word}\n");
+        write(&text);
+        let read = loaded(&file, &data).unwrap();
+        let (layout, jump) = (read.layout, read.keys("jump"));
+        assert_eq!((layout, jump), (Layout::Pc, &b"Q"[..]), "{word}");
+        for held in [Layout::Classic, Layout::Pc] {
+            write(&format!("layout = {}\n", held.name()));
+            let mut watcher = Watcher::of(Some(file.clone()));
+            assert_eq!(edit(&mut watcher, &text), held, "{word}");
+            // No such line at all.
+            assert_eq!(edit(&mut watcher, "jump = E\n"), held);
+            // Once more, over what an edit has chosen.
+            for other in [Layout::Pc, Layout::Classic] {
+                let named = format!("layout = {}\n", other.name());
+                assert_eq!(edit(&mut watcher, &named), other);
+                assert_eq!(edit(&mut watcher, &text), other, "{word}");
+            }
+        }
+    }
+    for (word, held, told) in [
+        (
+            "pcc",
+            Layout::Pc,
+            "unknown layout 'pcc', the pc layout stays",
+        ),
+        (
+            "pc x",
+            Layout::Classic,
+            "unknown layout 'pc x', the classic layout stays",
+        ),
+        ("", Layout::Pc, "no layout is named, the pc layout stays"),
+    ] {
+        let (_, mistakes) = Bindings::read(&format!("\nlayout = {word}\n"), held);
+        assert_eq!(mistakes, [(2, told.to_owned())]);
+    }
+    assert!(Bindings::template(Layout::Pc).contains(
+        "Without one of these two words the layout\n; stays as it is; at the start of the game it is pc.\n"
+    ));
 }
 
 /// The whole way from the switches, in a program of its own, as the switches are the process's.
