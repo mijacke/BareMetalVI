@@ -32,7 +32,14 @@ fn main() {
             .compile("launcher_settings");
         println!("cargo:rerun-if-changed=src/console_gpu.m");
         cc::Build::new().file("src/console_gpu.m").flag("-fobjc-arc").compile("console_gpu");
-        for framework in ["GameController", "IOKit", "ImageIO", "Metal", "UniformTypeIdentifiers"] {
+        for framework in [
+            "Carbon",
+            "GameController",
+            "IOKit",
+            "ImageIO",
+            "Metal",
+            "UniformTypeIdentifiers",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
