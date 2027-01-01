@@ -98,10 +98,6 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "BAREMETAL_KEYMAP",
         "a switch of later versions: the launcher shows the keys of a version that has it",
     ),
-    (
-        "BAREMETAL_CONTROLS_FILE",
-        "a switch of later versions: the launcher shows the keys of a version that has it",
-    ),
 ];
 
 /// `cargo xtask switches`: writes `docs/switches.md`.
