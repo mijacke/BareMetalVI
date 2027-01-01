@@ -390,6 +390,10 @@ fn virtual_key(code: u16) -> Option<u8> {
     })
 }
 
+/// `NSEventModifierFlags` of a key event.
+const OPTION: usize = 1 << 19;
+const COMMAND: usize = 1 << 20;
+
 /// Maps a macOS Carbon modifier key code (`kVK_*`) to its Windows virtual key
 /// and corresponding `NSEventModifierFlags` bit.
 fn modifier_key(code: u16) -> Option<(u8, usize)> {
@@ -404,61 +408,97 @@ fn modifier_key(code: u16) -> Option<(u8, usize)> {
     }
 }
 
-/// Hands a key-down, key-up or modifier flags-changed event to `GameInput`.
-/// Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
+/// Whether Cmd with this key is Quit. A menu's shortcut goes by the character, unlike the title's keys.
+unsafe fn is_quit(event: *mut AnyObject) -> bool {
+    // SAFETY: plain getters of a key event.
+    let (typed, bare): (Option<Retained<NSString>>, Option<Retained<NSString>>) =
+        unsafe { (msg_send![event, characters], msg_send![event, charactersIgnoringModifiers]) };
+    [typed, bare].into_iter().flatten().any(|c| c.to_string().eq_ignore_ascii_case("q"))
+}
+
+/// Hands a key-down, key-up or modifier flags-changed event to `GameInput`, by the key's place and never by
+/// the character it types. Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
 /// does not forward it and AppKit does not beep.
-unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
+///
+/// What lets the mouse go: F6 and F12 (which also take it again), Option+Esc, Cmd+Tab, the first Cmd+Q, and
+/// Esc unless a controls file is on (`controls`), where it is the title's pause. `skip` gives up the shader
+/// preparation before the title.
+unsafe fn key_event(
+    event: *mut AnyObject,
+    controls: bool,
+    capture: impl Fn(bool),
+    skip: impl Fn(),
+) -> bool {
     use baremetal_hle::modules::gameinput as input;
     // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
     let kind: usize = unsafe { msg_send![event, type] };
-    if kind == 12 {
-        // NSEventTypeFlagsChanged: modifier key pressed or released.
-        // SAFETY: `keyCode` and `modifierFlags` are valid on flags-changed events.
-        let (code, flags): (u16, usize) =
-            unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
-        if let Some((vk, mask)) = modifier_key(code) {
-            baremetal_hle::modules::gameinput::set_live_key(vk, flags & mask != 0);
-        }
-        return false;
-    }
-    if !matches!(kind, 10 | 11) {
+    if !matches!(kind, 10..=12) {
         return false;
     }
     // Only key events have a key code: NSEvent raises for any other kind.
-    // SAFETY: a key-down or key-up NSEvent; these are its plain getters.
+    // SAFETY: a key-down, key-up or flags-changed NSEvent; these are its plain getters.
     let (code, flags): (u16, usize) =
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
-    if flags & (1 << 20) != 0 {
-        if code == 48 && kind == 10 {
-            capture(false);
+    if kind == 12 {
+        // NSEventTypeFlagsChanged: modifier key pressed or released.
+        if let Some((vk, mask)) = modifier_key(code) {
+            input::set_live_key(vk, flags & mask != 0);
         }
         return false;
     }
-    if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
-        capture(false);
-        crate::warm::skip();
-    }
-    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
-    if code == 111 && input::mouse_on() {
-        // SAFETY: `isARepeat` is valid on key-down events.
-        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
-            capture(!CAPTURED.load(Ordering::Relaxed));
+    let down = kind == 10;
+    // SAFETY: `isARepeat` is valid on key-down and key-up events.
+    let first = down && !unsafe { msg_send![event, isARepeat] };
+    if flags & COMMAND != 0 {
+        if !down {
+            return false;
         }
+        if code == 48 {
+            capture(false);
+        }
+        // SAFETY: a key-down event.
+        if unsafe { is_quit(event) } {
+            // Q is a key of the title and Cmd is next to Space. With the mouse held the first Cmd+Q only lets it
+            // go, and a Q that repeats (held before Cmd came, or since) never quits.
+            let held = CAPTURED.load(Ordering::Relaxed);
+            if held && first {
+                capture(false);
+                tracing::info!("window: Cmd+Q let the mouse go, the next one quits");
+            }
+            return held || !first;
+        }
+        return false;
+    }
+    if code == 53 && first {
+        let option = flags & OPTION != 0;
+        if option || !controls {
+            capture(false);
+        }
+        // With a controls file Option+Esc is there for the mouse alone.
+        if !(option && controls) {
+            skip();
+        }
+    }
+    // F6 (kVK_F6) and F12 (kVK_F12) let the cursor go, or take it again.
+    if matches!(code, 97 | 111) && first && (input::mouse_on() || input::mouse_look_on()) {
+        capture(!CAPTURED.load(Ordering::Relaxed));
+    }
+    // A title that reads the mouse itself (`BAREMETAL_MOUSE`) does not get F12.
+    if code == 111 && input::mouse_on() {
         return true;
     }
     // F9 (kVK_F9) opens a pass-trace window instead of reaching the title
     // (`BAREMETAL_TRACE_PASSES_KEY=1`, docs/native-host-2.md).
     if code == 101 && pass_key_on() {
         // A held key repeats its key-down: only the first opens a window.
-        // SAFETY: `isARepeat` is valid on key-down events.
-        if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
+        if first {
             baremetal_gpu::native::pass_key();
         }
         return true;
     }
     if let Some(vk) = virtual_key(code) {
-        baremetal_hle::modules::gameinput::set_live_key(vk, kind == 10);
+        input::set_live_key(vk, down);
     }
     true
 }
@@ -1138,6 +1178,7 @@ unsafe fn event_loop(
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     let mut place = (false, std::ptr::null_mut());
+    let controls = baremetal_hle::modules::gameinput::controls_file().is_some();
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -1156,7 +1197,7 @@ unsafe fn event_loop(
                 let app_is_active: Bool = msg_send![app, isActive];
                 if !event.is_null()
                     && (!game_is_key.as_bool() || !app_is_active.as_bool()
-                        || !(key_event(event, |on| set_capture(window, on))
+                        || !(key_event(event, controls, |on| set_capture(window, on), crate::warm::skip)
                             || mouse_event(window, event)))
                 {
                     let _: () = msg_send![app, sendEvent: event];
@@ -1514,7 +1555,7 @@ mod tests {
 
             let capture = std::cell::Cell::new(None);
             // SAFETY: this test only passes events constructed by AppKit.
-            let handle_key = |event| unsafe { key_event(event, |on| capture.set(Some(on))) };
+            let handle_key = |event| unsafe { key_event(event, false, |on| capture.set(Some(on)), || ()) };
 
             // Gameplay key-down (Return = 36 -> 0x0D) is consumed (returns true).
             let ret_down = make_key(10, 0, 36);
@@ -1572,6 +1613,175 @@ mod tests {
 
             baremetal_hle::modules::gameinput::release_live_keys();
         });
+    }
+
+    /// A made-up key event. `typed` is the character that the player's keyboard layout gives the key.
+    #[derive(Clone, Copy)]
+    struct Key<'a> {
+        kind: usize,
+        code: u16,
+        flags: usize,
+        typed: &'a str,
+        repeat: bool,
+    }
+
+    const DOWN: Key = Key { kind: 10, code: 0, flags: 0, typed: "", repeat: false };
+    const UP: Key = Key { kind: 11, ..DOWN };
+
+    /// The window's keys without a window: whether it holds the mouse is `CAPTURED`, as in a run.
+    struct Keys {
+        controls: bool,
+        skipped: std::cell::Cell<u32>,
+    }
+
+    impl Keys {
+        /// With or without a controls file; no key is down.
+        fn new(controls: bool, holds_mouse: bool) -> Self {
+            baremetal_hle::modules::gameinput::release_live_keys();
+            CAPTURED.store(holds_mouse, Ordering::Relaxed);
+            Self { controls, skipped: std::cell::Cell::new(0) }
+        }
+
+        /// Whether the window kept the event from AppKit.
+        fn send(&self, key: Key) -> bool {
+            autoreleasepool(|_| {
+                let typed = NSString::from_str(key.typed);
+                // SAFETY: documented AppKit factory for synthetic key NSEvents, handled on this thread.
+                unsafe {
+                    let event: *mut AnyObject = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: key.kind,
+                        location: NSPoint::new(0.0, 0.0),
+                        modifierFlags: key.flags,
+                        timestamp: 0.0f64,
+                        windowNumber: 0isize,
+                        context: std::ptr::null_mut::<AnyObject>(),
+                        characters: &*typed,
+                        charactersIgnoringModifiers: &*typed,
+                        isARepeat: Bool::new(key.repeat),
+                        keyCode: key.code
+                    ];
+                    assert!(!event.is_null());
+                    let capture = |on| CAPTURED.store(on, Ordering::Relaxed);
+                    key_event(event, self.controls, capture, || self.skipped.set(self.skipped.get() + 1))
+                }
+            })
+        }
+
+        fn holds_mouse(&self) -> bool {
+            CAPTURED.load(Ordering::Relaxed)
+        }
+
+        /// The virtual keys that are down.
+        fn down(&self) -> Vec<u8> {
+            (0..=255).filter(|vk| baremetal_hle::modules::gameinput::is_live_key_down(*vk)).collect()
+        }
+    }
+
+    impl Drop for Keys {
+        fn drop(&mut self) {
+            baremetal_hle::modules::gameinput::release_live_keys();
+            CAPTURED.store(false, Ordering::Relaxed);
+        }
+    }
+
+    const ESC: Key = Key { code: 53, ..DOWN };
+
+    #[test]
+    fn escape_lets_the_mouse_go_only_without_a_controls_file() {
+        for (controls, holds_mouse_after) in [(false, false), (true, true)] {
+            let keys = Keys::new(controls, true);
+            assert!(keys.send(ESC));
+            assert_eq!(keys.holds_mouse(), holds_mouse_after, "controls file: {controls}");
+            // It is a key of the title and gives up the shader preparation, either way.
+            assert_eq!(keys.down(), [0x1B]);
+            assert_eq!(keys.skipped.get(), 1);
+            assert!(keys.send(Key { repeat: true, ..ESC }));
+            assert_eq!(keys.skipped.get(), 1);
+            assert!(keys.send(Key { code: 53, ..UP }));
+            assert!(keys.down().is_empty());
+        }
+    }
+
+    #[test]
+    fn option_escape_lets_the_mouse_go_with_and_without_a_controls_file() {
+        for controls in [false, true] {
+            let keys = Keys::new(controls, true);
+            assert!(keys.send(Key { flags: OPTION | 0x20, ..ESC }));
+            assert!(!keys.holds_mouse(), "controls file: {controls}");
+            assert_eq!(keys.down(), [0x1B]);
+            // With a controls file it is the key for the mouse, and the shader preparation goes on.
+            assert_eq!(keys.skipped.get(), u32::from(!controls));
+        }
+    }
+
+    #[test]
+    fn f6_and_f12_let_the_mouse_go_and_take_it_again() {
+        for controls in [false, true] {
+            for (code, vk) in [(97, 0x75), (111, 0x7B)] {
+                let keys = Keys::new(controls, true);
+                let key = Key { code, ..DOWN };
+                assert!(keys.send(key));
+                assert!(!keys.holds_mouse(), "key {code}");
+                // Both are also keys that the controls file can name.
+                assert_eq!(keys.down(), [vk]);
+                // Held down it does not go on changing.
+                assert!(keys.send(Key { repeat: true, ..key }));
+                assert!(!keys.holds_mouse(), "key {code}");
+                assert!(keys.send(Key { code, ..UP }));
+                assert!(keys.down().is_empty() && !keys.holds_mouse());
+                assert!(keys.send(key));
+                assert!(keys.holds_mouse(), "key {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_key_lets_the_mouse_go() {
+        let keys = Keys::new(true, true);
+        for code in (0..128).filter(|code| !matches!(code, 97 | 111)) {
+            assert!(keys.send(Key { code, ..DOWN }));
+            assert!(keys.holds_mouse(), "key {code}");
+            assert!(keys.send(Key { code, ..UP }));
+            assert!(keys.down().is_empty(), "key {code}");
+        }
+    }
+
+    const CMD_Q: Key = Key { code: 12, typed: "q", flags: COMMAND | 0x8, ..DOWN };
+
+    #[test]
+    fn with_the_mouse_held_the_first_command_q_only_lets_it_go() {
+        for controls in [false, true] {
+            let keys = Keys::new(controls, true);
+            assert!(keys.send(CMD_Q), "kept from AppKit, whose menu would quit");
+            assert!(!keys.holds_mouse());
+            // Still held down: it must not quit by itself.
+            assert!(keys.send(Key { repeat: true, ..CMD_Q }));
+            assert!(!keys.send(Key { kind: 11, ..CMD_Q }));
+            assert!(!keys.send(CMD_Q), "the next one is AppKit's");
+            assert!(keys.down().is_empty());
+        }
+        // With a free mouse it is AppKit's at once.
+        assert!(!Keys::new(true, false).send(CMD_Q));
+    }
+
+    #[test]
+    fn command_that_comes_to_a_held_q_does_not_quit() {
+        let keys = Keys::new(true, true);
+        assert!(keys.send(Key { code: 12, typed: "q", ..DOWN }));
+        assert!(keys.send(Key { repeat: true, ..CMD_Q }));
+        assert!(keys.holds_mouse());
+        assert_eq!(keys.down(), [b'Q']);
+    }
+
+    /// AppKit's menu goes by the character, so the key for Quit is where the layout has its Q.
+    #[test]
+    fn quit_is_the_key_that_types_q() {
+        let keys = Keys::new(true, true);
+        assert!(!keys.send(Key { typed: "a", ..CMD_Q }));
+        assert!(keys.holds_mouse());
+        assert!(keys.send(Key { code: 0, ..CMD_Q }));
+        assert!(!keys.holds_mouse());
     }
 
     /// Sets a button of a software gamepad (`controllerWithExtendedGamepad`).
