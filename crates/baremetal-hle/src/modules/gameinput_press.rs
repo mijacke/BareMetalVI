@@ -16,9 +16,10 @@ use std::collections::BTreeSet;
 use super::KeyState;
 use super::slow::{LATCH_HOLD, LATCH_MAX};
 
-/// The most changes of one key that wait: sixteen presses, and their releases. A hand does not get there while the
-/// title reads; what clicks by itself would else go on for long after it stopped.
-const MOST: u8 = 32;
+/// The most presses of one key that wait, each with its release. On long frames a fast hand gets there, and the next
+/// press is then part of the one before: a game that goes on shooting for seconds after the hand has stopped is worse
+/// than one that drops the sixth click.
+const MOST: u64 = 5;
 
 /// One key, and what a reader has seen of it.
 struct Key {
@@ -158,7 +159,8 @@ impl Memory {
             self.counts.short += 1;
         }
         key.waiting += 1;
-        if key.waiting > MOST {
+        // Only a press gets here. It goes with the release before it, so the key ends as the hand has it.
+        if key.unseen() > MOST {
             key.waiting -= 2;
             self.counts.dropped += 1;
         }
@@ -454,6 +456,32 @@ mod tests {
         assert!(keys.pad.read(249 * MS).is_empty());
     }
 
+    /// What is dropped is a press with its release: whatever the hand did, the key ends as the hand has it, and after the
+    /// reads of five presses it is over.
+    #[test]
+    fn however_many_changes_wait_the_key_ends_as_the_hand_has_it() {
+        for shown in [false, true] {
+            for changes in 0..40 {
+                let mut memory = Memory::new();
+                memory.set(key(b'E'), shown);
+                memory.read(0);
+                let mut down = shown;
+                for _ in 0..changes {
+                    down = !down;
+                    memory.set(key(b'E'), down);
+                }
+                let reads: Vec<bool> = (1..=14)
+                    .map(|frame| !memory.read(frame * 62 * MS).is_empty())
+                    .collect();
+                assert_eq!(reads[11..], [down; 3], "{shown}, {changes} changes");
+                let presses = (changes + u64::from(!shown)) / 2;
+                let counts = memory.counts;
+                assert_eq!(counts.handed - u64::from(shown), presses.min(5));
+                assert_eq!(counts.dropped, presses.saturating_sub(5));
+            }
+        }
+    }
+
     #[test]
     fn a_key_that_clicks_by_itself_does_not_go_on_for_long() {
         let mut memory = Memory::new();
@@ -464,7 +492,7 @@ mod tests {
         let presses = (1..=1000)
             .filter(|frame| !memory.read(frame * 62 * MS).is_empty())
             .count();
-        assert_eq!(presses, usize::from(MOST / 2));
+        assert_eq!(presses, 5);
         let counts = memory.counts;
         assert_eq!(
             counts.seen,
