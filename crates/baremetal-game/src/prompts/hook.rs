@@ -497,6 +497,7 @@ fn redrawn(
                     "prompts: Nintendo labels drawn into the icon movie"
                 ),
             }
+            census::look_drawn(style, original, redrawn);
             return Ok(Some(redrawn));
         }
         Err(Refusal::NotIconMovie) => return Err(NotIconMovie),

@@ -325,13 +325,6 @@ pub(super) fn movie_read(movie: &[u8]) {
 /// `redrawn` is `movie` drawn in `style`. Logs the icons that a key look could draw and left as they were: it has no
 /// key for their control, or a letter is missing, which has a line of its own. A pad's look is not counted. It leaves
 /// sticks and others on purpose, as the title's pictures of them are a pad's too.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the hook calls it where a look was drawn; that line comes with the join"
-    )
-)]
 pub(super) fn look_drawn(style: Style, movie: &[u8], redrawn: &[u8]) {
     if matches!(style, Style::PlayStation | Style::Nintendo) {
         return;
