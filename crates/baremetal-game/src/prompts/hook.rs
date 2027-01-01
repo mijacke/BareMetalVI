@@ -526,10 +526,9 @@ fn combined(
     // Linkage/export consumers must share the live class as well. Their
     // underlying geometry stays console, so an AS3-less image consumer or a
     // refused transform cannot retain a keyboard snapshot.
-    let (base, base_movie) = if link_originals {
-        (None, own_movie(original))
-    } else {
-        (base, base_movie)
+    let (base, base_movie) = match own_movie(original).filter(|_| link_originals) {
+        Some(own) => (None, own),
+        None => (base, base_movie),
     };
     let made_before = |kept: &Kept| {
         kept.combined
@@ -613,8 +612,9 @@ unsafe fn keep(memory: &InMemory) {
     {
         // Counted also when nothing could be drawn: then the count is what says why.
         census::movie_read(original);
-        if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
+        if !redrawn.is_empty()
+            && let Some(own) = own_movie(original)
+        {
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             for &(base, base_movie) in &looks {
@@ -639,18 +639,26 @@ unsafe fn keep(memory: &InMemory) {
 }
 
 /// The title's own icon movie, kept for as long as it runs: once for each
-/// distinct movie.
-fn own_movie(original: &[u8]) -> &'static [u8] {
+/// distinct movie, and `None` for one more than [`MOST_DRAWN`].
+fn own_movie(original: &[u8]) -> Option<&'static [u8]> {
     static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
-    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+    kept_in(
+        &mut OWN.lock().unwrap_or_else(PoisonError::into_inner),
+        original,
+    )
+}
+
+/// [`own_movie`] out of those in `own`.
+fn kept_in(own: &mut Vec<&'static [u8]>, original: &[u8]) -> Option<&'static [u8]> {
     if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
-        return movie;
+        return Some(movie);
+    }
+    if own.len() >= MOST_DRAWN {
+        return None;
     }
     let movie: &'static [u8] = Box::leak(original.into());
-    if own.len() < MOST_DRAWN {
-        own.push(movie);
-    }
-    movie
+    own.push(movie);
+    Some(movie)
 }
 
 /// The copies served of the movie the store keeps at `memory`, one per look
@@ -1286,7 +1294,7 @@ mod tests {
             .ok()
             .flatten()
             .unwrap();
-        let own = super::own_movie(&broken);
+        let own = super::own_movie(&broken).unwrap();
         assert_eq!(
             super::combined(
                 &broken,
@@ -1357,6 +1365,17 @@ mod tests {
         assert_eq!(looks.map(|looks| looks.len()), Some(0));
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
         assert!(super::redrawn_looks(&other, &styles, &fonts).is_none());
+    }
+
+    #[test]
+    fn one_icon_movie_too_many_is_left_to_the_title() {
+        let mut own = Vec::new();
+        for movie in 0..super::MOST_DRAWN as u8 {
+            assert_eq!(super::kept_in(&mut own, &[movie]), Some(&[movie][..]));
+        }
+        assert_eq!(super::kept_in(&mut own, &[200]), None);
+        assert_eq!(super::kept_in(&mut own, &[0]), Some(&[0][..]));
+        assert_eq!(own.len(), super::MOST_DRAWN);
     }
 
     #[test]

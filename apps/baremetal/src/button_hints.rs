@@ -329,6 +329,14 @@ fn word(at: usize, offset: usize) -> Option<usize> {
     read(at, offset).map(usize::from_le_bytes)
 }
 
+/// The word at `offset` of an object's `bytes`, already read.
+fn word_of(bytes: &[u8], offset: usize) -> Option<usize> {
+    bytes
+        .get(offset..)?
+        .first_chunk()
+        .map(|word| usize::from_le_bytes(*word))
+}
+
 /// A class name, copied from the title's.
 struct ClassName {
     bytes: [u8; LONGEST_NAME],
@@ -347,14 +355,15 @@ fn class_name(count: u32, value: usize) -> Option<ClassName> {
     if count == 0 {
         return None;
     }
-    let string = word(value, VALUE_OBJECT_AT)?;
-    let len = u32::from_le_bytes(read(string, STRING_LENGTH_AT)?) as usize;
+    // The text's address and its length, in one read.
+    let string: [u8; STRING_LENGTH_AT + 4] = read(word(value, VALUE_OBJECT_AT)?, 0)?;
+    let len = u32::from_le_bytes(*string.last_chunk()?) as usize;
     let mut name = ClassName {
         bytes: [0; LONGEST_NAME],
         len,
     };
     let into = name.bytes.get_mut(..len).filter(|into| !into.is_empty())?;
-    let text = word(string, 0).filter(|&text| text != 0)?;
+    let text = word_of(&string, 0).filter(|&text| text != 0)?;
     safe_read(text as *const u8, into).then_some(name)
 }
 
@@ -365,9 +374,9 @@ fn domain_of(caller: usize, this: usize) -> Option<(usize, usize)> {
     if read::<1>(caller, CALLER_BUSY_AT)? != [0] {
         return None;
     }
-    let traits = word(this, TRAITS_AT)?;
-    let vm = word(word(traits, TRAITS_FILE_AT)?, FILE_VM_AT)?;
-    Some((vm, word(traits, TRAITS_DOMAIN_AT)?))
+    let traits: [u8; TRAITS_DOMAIN_AT + 8] = read(word(this, TRAITS_AT)?, 0)?;
+    let vm = word(word_of(&traits, TRAITS_FILE_AT)?, FILE_VM_AT)?;
+    Some((vm, word_of(&traits, TRAITS_DOMAIN_AT)?))
 }
 
 /// The controls file's labels, as the prompts take them.
