@@ -557,6 +557,43 @@ mod tests {
     }
 
     #[test]
+    fn at_a_few_frames_a_second_four_reads_go_by_before_the_stick_has_the_mouse() {
+        let mut camera = on();
+        // The hand moves all the time, so the stick is off rest when it has the mouse.
+        let taken: Vec<bool> = (1..=6)
+            .map(|frame| {
+                let now = frame * 330 * MS;
+                let taken = camera.takes(now);
+                camera.title_read(taken, taken, now);
+                taken
+            })
+            .collect();
+        assert_eq!(taken, [true, true, true, true, false, true]);
+    }
+
+    #[test]
+    fn a_clock_that_moves_within_a_frame_shares_the_travel_and_doubles_none() {
+        let mut camera = on();
+        let mut turned = 0.0;
+        for frame in 1..=10u64 {
+            let now = frame * 62 * MS;
+            read(&mut camera, now);
+            camera.moved(10.0, 0.0, now);
+            for which in 0..2u64 {
+                let at = now + (1 + 10 * which) * MS;
+                turned += camera
+                    .asked(0x1000 * (which as usize + 1), (at / MS) as u32, at)
+                    .map_or(0.0, |turn| turn.dx);
+                camera.moved(1.0, 0.0, at + MS);
+            }
+        }
+        // All but the last count, which still waits; and the log's word against the clock in each frame.
+        assert_eq!(turned, 119.0);
+        adds_up(&camera);
+        assert_eq!((camera.counts.pairs, camera.counts.clock_moved), (0, 10));
+    }
+
+    #[test]
     fn keys_on_the_stick_neither_give_the_mouse_away_nor_store_it_up() {
         let mut camera = on();
         let mut now = 0;
