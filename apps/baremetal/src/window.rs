@@ -574,13 +574,14 @@ unsafe fn is_quit(event: *mut AnyObject) -> bool {
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
 /// does not forward it and AppKit does not beep.
 ///
-/// What lets the mouse go: F6 and F12 (which also take it again), Option+Esc, Cmd+Tab, the first Cmd+Q, and
-/// Esc unless a controls file is on (`controls`), where it is the title's pause. `skip` gives up the shader
-/// preparation before the title.
+/// What lets the mouse go: F6 and F12, Option+Esc, Cmd+Tab, the first Cmd+Q, and Esc unless a controls file is
+/// on (`controls`), where it is the title's pause. F6 and F12 also take it again, if the pointer is
+/// `over_picture`. `skip` gives up the shader preparation before the title.
 unsafe fn key_event(
     event: *mut AnyObject,
     controls: bool,
     capture: impl Fn(bool),
+    over_picture: impl Fn() -> bool,
     skip: impl Fn(),
 ) -> bool {
     use baremetal_hle::modules::gameinput as input;
@@ -642,9 +643,14 @@ unsafe fn key_event(
             skip();
         }
     }
-    // F6 (kVK_F6) and F12 (kVK_F12) let the cursor go, or take it again.
+    // F6 (kVK_F6) and F12 (kVK_F12) let the cursor go, or take it again. Held over another program's window it
+    // would be hidden there, and that program would get the clicks.
     if matches!(code, 97 | 111) && first && (input::mouse_on() || input::mouse_look_on()) {
-        capture(!CAPTURED.load(Ordering::Relaxed));
+        if CAPTURED.load(Ordering::Relaxed) {
+            capture(false);
+        } else if over_picture() {
+            capture(true);
+        }
     }
     // A title that reads the mouse itself (`BAREMETAL_MOUSE`) does not get F12.
     if code == 111 && input::mouse_on() {
@@ -834,10 +840,30 @@ unsafe fn in_content(window: &AnyObject, event: *mut AnyObject) -> bool {
         if !std::ptr::eq(ours, window) {
             return false;
         }
-        let at: NSPoint = msg_send![event, locationInWindow];
+        in_picture(window, msg_send![event, locationInWindow])
+    }
+}
+
+/// Whether `at`, in the window's coordinates, lies in its content view.
+unsafe fn in_picture(window: &AnyObject, at: NSPoint) -> bool {
+    // SAFETY: the window has a content view.
+    let size = unsafe {
         let view: *mut AnyObject = msg_send![window, contentView];
         let frame: NSRect = msg_send![view, frame];
-        at.x >= 0.0 && at.y >= 0.0 && at.x <= frame.size.width && at.y <= frame.size.height
+        frame.size
+    };
+    at.x >= 0.0 && at.y >= 0.0 && at.x <= size.width && at.y <= size.height
+}
+
+/// Whether a click now would land in the window's content view, and not in a window above it or beside it.
+unsafe fn pointer_over_picture(window: &AnyObject) -> bool {
+    // SAFETY: AppKit queries on the main thread, with the live game window.
+    unsafe {
+        let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let hit: isize =
+            msg_send![class!(NSWindow), windowNumberAtPoint: at, belowWindowWithWindowNumber: 0isize];
+        let ours: isize = msg_send![window, windowNumber];
+        hit == ours && in_picture(window, msg_send![window, convertPointFromScreen: at])
     }
 }
 
@@ -1413,12 +1439,15 @@ unsafe fn event_loop(
                     inMode: &*mode,
                     dequeue: Bool::YES
                 ];
+                let keys = |event| {
+                    let capture = |on| set_capture(window, on);
+                    key_event(event, controls, capture, || pointer_over_picture(window), crate::warm::skip)
+                };
                 let game_is_key: Bool = msg_send![window, isKeyWindow];
                 let app_is_active: Bool = msg_send![app, isActive];
                 if !event.is_null()
                     && (!game_is_key.as_bool() || !app_is_active.as_bool()
-                        || !(key_event(event, controls, |on| set_capture(window, on), crate::warm::skip)
-                            || mouse_event(window, event)))
+                        || !(keys(event) || mouse_event(window, event)))
                 {
                     let _: () = msg_send![app, sendEvent: event];
                 }
@@ -1777,7 +1806,7 @@ mod tests {
 
             let capture = std::cell::Cell::new(None);
             // SAFETY: this test only passes events constructed by AppKit.
-            let handle_key = |event| unsafe { key_event(event, false, |on| capture.set(Some(on)), || ()) };
+            let handle_key = |event| unsafe { key_event(event, false, |on| capture.set(Some(on)), || true, || ()) };
 
             // Gameplay key-down (Return = 36 -> 0x0D) is consumed (returns true).
             let ret_down = make_key(10, 0, 36);
@@ -1856,6 +1885,7 @@ mod tests {
     /// The window's keys without a window: whether it holds the mouse is `CAPTURED`, as in a run.
     struct Keys {
         controls: bool,
+        over_picture: bool,
         skipped: std::cell::Cell<u32>,
     }
 
@@ -1865,7 +1895,7 @@ mod tests {
             baremetal_hle::modules::gameinput::release_live_keys();
             CAPTURED.store(holds_mouse, Ordering::Relaxed);
             *NO_QUIT_UNTIL.lock().unwrap() = 0.0;
-            Self { controls, skipped: std::cell::Cell::new(0) }
+            Self { controls, over_picture: true, skipped: std::cell::Cell::new(0) }
         }
 
         /// Whether the window kept the event from AppKit.
@@ -1889,7 +1919,8 @@ mod tests {
                     ];
                     assert!(!event.is_null());
                     let capture = |on| CAPTURED.store(on, Ordering::Relaxed);
-                    key_event(event, self.controls, capture, || self.skipped.set(self.skipped.get() + 1))
+                    let skip = || self.skipped.set(self.skipped.get() + 1);
+                    key_event(event, self.controls, capture, || self.over_picture, skip)
                 }
             })
         }
@@ -1959,6 +1990,20 @@ mod tests {
                 assert!(keys.send(key));
                 assert!(keys.holds_mouse(), "key {code}");
             }
+        }
+    }
+
+    #[test]
+    fn f6_and_f12_take_the_mouse_only_over_the_picture() {
+        for code in [97, 111] {
+            let mut keys = Keys::new(true, false);
+            keys.over_picture = false;
+            assert!(keys.send(Key { code, ..DOWN }));
+            assert!(!keys.holds_mouse(), "key {code}");
+            // They let it go wherever it is.
+            CAPTURED.store(true, Ordering::Relaxed);
+            assert!(keys.send(Key { code, ..DOWN }));
+            assert!(!keys.holds_mouse(), "key {code}");
         }
     }
 
