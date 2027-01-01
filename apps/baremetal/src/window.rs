@@ -812,7 +812,14 @@ unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject) -> bool {
             let (dx, dy, momentum): (f64, f64, usize) = unsafe {
                 (msg_send![event, deltaX], msg_send![event, deltaY], msg_send![event, momentumPhase])
             };
-            input::add_live_mouse_wheel(dx, dy, momentum != 0);
+            // SAFETY: the event is a scroll wheel event, which has this property.
+            let precise: Bool = unsafe { msg_send![event, hasPreciseScrollingDeltas] };
+            // A trackpad or a smooth mouse tells of a finger's way in many small events, a wheel of its notches.
+            if precise.as_bool() {
+                input::add_live_mouse_swipe(dx, dy, momentum != 0);
+            } else {
+                input::add_live_mouse_wheel(dx, dy, momentum != 0);
+            }
             true
         }
         _ => false,
