@@ -115,6 +115,15 @@ impl Run {
         out.cast()
     }
 
+    /// The polls of `ms` milliseconds without a read.
+    fn polls(&self, ms: u64) {
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(ms) {
+            std::thread::sleep(POLL);
+            self.0.poll();
+        }
+    }
+
     fn read(&self) -> PadState {
         let reading = self.reading(GAMEPAD_KIND, FALLBACK);
         let mut pad = PadState::default();
@@ -465,6 +474,33 @@ fn the_keyboard_and_the_pad_each_see_a_tap() {
             tap(CAPS_LOCK);
             assert_eq!(run.keyboard(), [(CAPS_LOCK, 0x3A)]);
             assert_eq!(run.frame().buttons, LEFT_STICK | RIGHT_STICK);
+        },
+    );
+}
+
+/// The window gives each change of Caps Lock as a press of 120 ms. Under about 8 frames a second that is over before the
+/// title reads, here in the middle of a frame of 190 ms.
+#[test]
+fn a_change_of_caps_lock_is_one_press_at_five_frames_a_second() {
+    alone(
+        "a_change_of_caps_lock_is_one_press_at_five_frames_a_second",
+        Some(PC),
+        None,
+        || {
+            let run = Run::started();
+            assert!(run.keyboard().is_empty());
+            for _ in 0..2 {
+                run.polls(30);
+                set_live_key(CAPS_LOCK, true);
+                run.polls(120);
+                set_live_key(CAPS_LOCK, false);
+                run.polls(40);
+                assert_eq!(run.read().buttons, LEFT_STICK | RIGHT_STICK);
+                assert_eq!(run.keyboard(), [(CAPS_LOCK, 0x3A)]);
+                run.polls(190);
+                assert_eq!(run.read(), PadState::default());
+                assert!(run.keyboard().is_empty());
+            }
         },
     );
 }

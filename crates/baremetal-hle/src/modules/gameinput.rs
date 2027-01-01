@@ -1364,6 +1364,7 @@ fn vk_to_scan_code(vk: u8) -> u32 {
         0x23 => 0xE04F, // End
         0x28 => 0xE050, // Down
         0x22 => 0xE051, // Page Down
+        0x2D => 0xE052, // Insert
         0x2E => 0xE053, // Delete
         _ => 0,
     }
@@ -2553,6 +2554,17 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), all);
+    }
+
+    /// Insert and the keys beside it send the code of the keypad's key with the same name on it, behind 0xE0.
+    #[test]
+    fn insert_and_its_neighbours_have_the_codes_of_the_keypad() {
+        assert_eq!(vk_to_scan_code(0x2D), 0xE052);
+        // Insert, Delete, Home, End, Page Up, Page Down, left, up, right, down: on 0, ., 7, 1, 9, 3, 4, 8, 6, 2.
+        let keys = [0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28];
+        for (vk, keypad) in keys.into_iter().zip([0x60, 0x6E, 0x67, 0x61, 0x69, 0x63, 0x64, 0x68, 0x66, 0x62]) {
+            assert_eq!(vk_to_scan_code(vk), 0xE000 | vk_to_scan_code(keypad), "{vk:#x}");
+        }
     }
 
     #[test]
