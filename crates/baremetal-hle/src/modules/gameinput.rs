@@ -733,7 +733,9 @@ impl State {
                 let look = &mut lock(&LIVE_MOUSE).look;
                 if live_pad_active() {
                     look.give_way();
-                    (PadState::default(), look.held(now), (0.0, 0.0))
+                    // A read for the mouse too: with the controller let go, its next click counts.
+                    let (_, buttons, _) = look.sample(now, 0.0);
+                    (PadState::default(), buttons, (0.0, 0.0))
                 } else {
                     look.sample(now, sensitivity * speed)
                 }

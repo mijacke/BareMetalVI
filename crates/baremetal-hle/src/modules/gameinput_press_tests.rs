@@ -453,6 +453,94 @@ fn losing_the_window_drops_what_waits_and_lets_go() {
     );
 }
 
+/// Keys, clicks and the wheel, each more than once.
+fn press_about() {
+    for _ in 0..5 {
+        tap(0x0D); // Enter
+        tap(b'E');
+        click(0);
+        add_live_mouse_wheel(0.0, 1.0, false);
+    }
+}
+
+/// The window is there minutes before the title asks for its input.
+#[test]
+fn what_was_pressed_before_the_title_began_to_read_does_not_arrive() {
+    alone(
+        "what_was_pressed_before_the_title_began_to_read_does_not_arrive",
+        Some(PC),
+        None,
+        || {
+            press_about();
+            let run = Run::new();
+            // Nor what is pressed between the host's start and the title's first read.
+            run.polls(30);
+            press_about();
+            for frame in 0..12 {
+                assert_eq!(run.frame(), PadState::default(), "frame {frame}");
+                assert!(run.keyboard().is_empty(), "frame {frame}");
+            }
+            // From then on a tap waits.
+            tap(b'E');
+            assert_eq!(run.frame().buttons, RIGHT);
+            assert_eq!(run.keyboard(), [(b'E', 0x12)]);
+        },
+    );
+}
+
+#[test]
+fn what_was_pressed_while_the_title_did_not_read_for_two_seconds_does_not_arrive() {
+    alone(
+        "what_was_pressed_while_the_title_did_not_read_for_two_seconds_does_not_arrive",
+        Some(PC),
+        None,
+        || {
+            let run = Run::started();
+            assert!(run.keyboard().is_empty());
+            press_about();
+            set_live_key(b'W', true);
+            run.polls(2_050);
+            for frame in 0..12 {
+                // Only what is held.
+                let walk = PadState {
+                    left_y: 1.0,
+                    ..PadState::default()
+                };
+                assert_eq!(run.frame(), walk, "frame {frame}");
+                assert_eq!(run.keyboard(), [(b'W', 0x11)], "frame {frame}");
+            }
+        },
+    );
+}
+
+#[test]
+fn a_click_counts_right_after_a_controller_was_in_use() {
+    alone(
+        "a_click_counts_right_after_a_controller_was_in_use",
+        Some(PC),
+        None,
+        || {
+            let run = Run::started();
+            set_live_pad(ControllerSnapshot {
+                a: true,
+                ..Default::default()
+            });
+            for _ in 0..115 {
+                click(0);
+                add_live_mouse_wheel(0.0, 1.0, false);
+                let pad = run.frame();
+                assert_eq!((pad.buttons, pad.right_trigger), (A, 0.0));
+            }
+            release_live_pad();
+            click(0);
+            add_live_mouse_wheel(0.0, 1.0, false);
+            let pad = run.frame();
+            assert_eq!((pad.buttons, pad.right_trigger), (UP_NOTCH, 1.0));
+            assert_eq!(run.frame(), PadState::default());
+        },
+    );
+}
+
 /// The title reads the keyboard beside the pad: what one of them has seen still waits for the other.
 #[test]
 fn the_keyboard_and_the_pad_each_see_a_tap() {

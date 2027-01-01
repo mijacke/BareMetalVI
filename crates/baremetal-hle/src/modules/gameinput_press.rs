@@ -120,7 +120,7 @@ impl Counts {
 /// What one reader of the input has seen of the keys, and what it has still to see.
 pub(super) struct Memory {
     keys: Vec<Key>,
-    /// The last read, or the first look when there was none yet (µs).
+    /// The last read (µs).
     read: Option<u64>,
     pub(super) counts: Counts,
 }
@@ -181,10 +181,16 @@ impl Memory {
         }
     }
 
-    /// The keys a read at `now` would show. With no read for [`LATCH_MAX`] nothing waits, so that a title that stops
-    /// reading never finds a key stuck down, or the taps of a loading screen.
+    /// Whether nobody reads: the title has not begun to, or has not for [`LATCH_MAX`].
+    pub(super) fn is_unread(&self, now: u64) -> bool {
+        self.read
+            .is_none_or(|at| now.saturating_sub(at) >= LATCH_MAX)
+    }
+
+    /// The keys a read at `now` would show. While nobody reads nothing waits, so that the title never finds a key stuck
+    /// down, or the taps of a loading screen.
     pub(super) fn look(&mut self, now: u64) -> Vec<KeyState> {
-        if now.saturating_sub(*self.read.get_or_insert(now)) >= LATCH_MAX {
+        if self.is_unread(now) {
             self.settle();
         }
         self.keys
@@ -407,6 +413,20 @@ mod tests {
         let counts = memory.counts;
         assert_eq!((counts.seen, counts.handed, counts.dropped), (6, 3, 3));
         assert_eq!((counts.pauses, counts.longest_gap), (1, 62 * MS));
+    }
+
+    #[test]
+    fn before_the_first_read_the_keys_are_as_they_are() {
+        let mut memory = Memory::new();
+        tap(&mut memory, b'E');
+        memory.set(key(b'W'), true);
+        for ms in [0, 8, 16] {
+            assert_eq!(codes(memory.look(ms * MS)), b"W");
+        }
+        tap(&mut memory, b'E');
+        assert_eq!(codes(memory.read(24 * MS)), b"W");
+        tap(&mut memory, b'E');
+        assert_eq!(codes(memory.read(86 * MS)), b"WE");
     }
 
     #[test]

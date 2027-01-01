@@ -105,6 +105,9 @@ impl MouseLook {
     pub(super) fn sample(&mut self, now: u64, sensitivity: f64) -> (PadState, u32, (f32, f32)) {
         let dx = std::mem::take(&mut self.dx);
         let dy = std::mem::take(&mut self.dy);
+        if self.clicks.is_unread(now) {
+            self.clicks.counts.dropped += self.drop_notches();
+        }
         let buttons = bits(&self.clicks.read(now));
         let pad = PadState {
             buttons: self.turn(now),
@@ -137,7 +140,13 @@ impl MouseLook {
     }
 
     fn drop_travel(&mut self) -> u64 {
-        (self.dx, self.dy, self.swipe) = (0.0, 0.0, 0.0);
+        (self.dx, self.dy) = (0.0, 0.0);
+        self.drop_notches()
+    }
+
+    /// Drops the notches that wait, and a finger's way to its next. Gives how many.
+    fn drop_notches(&mut self) -> u64 {
+        self.swipe = 0.0;
         let waiting = self.wheel.len() as u64;
         self.wheel.clear();
         waiting
@@ -178,7 +187,9 @@ mod tests {
 
     impl Reader {
         fn new() -> Reader {
-            Reader(MouseLook::new(), 0)
+            let mut mouse = MouseLook::new();
+            mouse.sample(0, 0.0);
+            Reader(mouse, 0)
         }
 
         fn sample(&mut self, sensitivity: f64) -> PadState {
@@ -284,6 +295,29 @@ mod tests {
         assert_eq!(mouse.shoulders(), [0]);
         mouse.0.swipe(-1.0);
         assert_eq!(mouse.shoulders(), [RIGHT_SHOULDER, 0]);
+    }
+
+    /// As with a click, a notch of a loading screen is not for the title. The mouse's way is no press: it is the camera's
+    /// to judge.
+    #[test]
+    fn notches_wait_only_for_a_title_that_reads() {
+        let mut mouse = MouseLook::new();
+        mouse.scroll(1.0);
+        mouse.swipe(4.0);
+        mouse.motion(9.0, 9.0);
+        let (pad, _, way) = mouse.sample(0, 0.025);
+        assert_eq!((pad.buttons, way), (0, (9.0, 9.0)), "before the first read");
+        mouse.swipe(4.0);
+        for dy in [1.0, 1.0, -1.0] {
+            mouse.scroll(dy);
+        }
+        assert_eq!(mouse.sample(1_999_999, 0.025).0.buttons, LEFT_SHOULDER);
+        mouse.motion(9.0, 9.0);
+        let (pad, _, way) = mouse.sample(3_999_999, 0.025);
+        assert_eq!((pad.buttons, way), (0, (9.0, 9.0)));
+        assert_eq!(mouse.sample(4_061_999, 0.025).0, PadState::default());
+        let counts = mouse.take_counts();
+        assert_eq!((counts.seen, counts.handed, counts.dropped), (4, 1, 3));
     }
 
     #[test]
