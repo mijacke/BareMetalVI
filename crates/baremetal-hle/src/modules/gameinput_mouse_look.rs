@@ -7,9 +7,9 @@ use super::press::{Counts, Memory};
 use super::slow::LATCH_HOLD;
 use super::{KeyState, LEFT_SHOULDER, MOUSE_LEFT, MOUSE_RIGHT, PadState, RIGHT_SHOULDER};
 
-/// The most notches of the wheel that wait. Each takes the title two reads, so a wheel left spinning stops about a
-/// second after the hand does.
-const NOTCHES: usize = 8;
+/// The most notches of the wheel that wait. Each takes the title two reads, so a wheel left spinning stops about half
+/// a second after the hand does.
+const NOTCHES: usize = 5;
 /// How far a finger goes for one notch, in AppKit's `deltaY`. A guess (#1245).
 const SWIPE: f64 = 5.0;
 
@@ -283,7 +283,7 @@ mod tests {
         let turns: [u32; 40] = mouse.shoulders();
         assert_eq!(turns.iter().filter(|&&turn| turn == down).count(), NOTCHES);
         let counts = mouse.0.take_counts();
-        assert_eq!((counts.seen, counts.handed, counts.dropped), (106, 14, 92));
+        assert_eq!((counts.seen, counts.handed, counts.dropped), (106, 11, 95));
         assert_eq!(mouse.0.take_counts(), Counts::default());
     }
 
