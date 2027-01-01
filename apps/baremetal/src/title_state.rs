@@ -411,7 +411,10 @@ impl Watch {
         self.looks += 1;
         let spent = done.saturating_sub(begun);
         self.spent_us += spent;
-        self.longest_look_us = self.longest_look_us.max(spent);
+        // The first look also sets up what the reads use, which takes some milliseconds and would hide the rest.
+        if self.looks > 1 {
+            self.longest_look_us = self.longest_look_us.max(spent);
+        }
         let due = done.saturating_sub(self.logged) >= LOG_EVERY_US;
         if due {
             self.logged = done;
@@ -692,12 +695,13 @@ mod tests {
     #[test]
     fn the_numbers_are_due_once_a_minute() {
         let mut watch = Watch::default();
-        let due: Vec<u64> = (1..=150)
+        watch.looked(0, 90_000);
+        let due: Vec<u64> = (2..=150)
             .map(|second| second * 1_000_000)
             .filter(|&now| watch.looked(now - 30, now))
             .collect();
         assert_eq!(due, [60_000_000, 120_000_000]);
-        assert_eq!((watch.looks, watch.spent_us), (150, 150 * 30));
+        assert_eq!((watch.looks, watch.spent_us), (150, 90_000 + 149 * 30));
         watch.looked(151_000_000, 151_050_000);
         watch.looked(152_000_000, 152_000_010);
         assert_eq!(watch.longest_look_us, 50_000);
