@@ -9,9 +9,13 @@ use baremetal_core::switches;
 
 const PC: &str = "layout = pc\n";
 const ESC: u8 = 0x1B;
+const SHIFT: u8 = 0xA0;
 const CAPS_LOCK: u8 = 0x14;
 const F5: u8 = 0x74;
 const BRACKET_RIGHT: u8 = 0xDD;
+/// A notch of the wheel away from the player, towards the player.
+const UP_NOTCH: u32 = LEFT;
+const DOWN_NOTCH: u32 = RIGHT;
 
 /// Runs `test` in a process of its own, with a controls file of the text `controls` if there is one, and with
 /// `setting`, a switch and its value.
@@ -349,6 +353,30 @@ fn two_clicks_between_two_reads_are_two_shots() {
             click(4);
             assert_eq!(run.frame().buttons, RIGHT_SHOULDER);
             assert_eq!(run.frame(), PadState::default());
+        },
+    );
+}
+
+#[test]
+fn each_notch_of_the_wheel_is_a_press_also_with_shift_held() {
+    alone(
+        "each_notch_of_the_wheel_is_a_press_also_with_shift_held",
+        Some(PC),
+        None,
+        || {
+            let run = Run::started();
+            let frames = |n| (0..n).map(|_| run.frame().buttons).collect::<Vec<u32>>();
+            add_live_mouse_wheel(0.0, 1.0, false);
+            add_live_mouse_wheel(0.0, 1.0, false);
+            assert_eq!(frames(5), [UP_NOTCH, 0, UP_NOTCH, 0, 0]);
+            // In order, and never both at once.
+            add_live_mouse_wheel(0.0, 1.0, false);
+            add_live_mouse_wheel(0.0, -1.0, false);
+            assert_eq!(frames(3), [UP_NOTCH, DOWN_NOTCH, 0]);
+            set_live_key(SHIFT, true);
+            assert_eq!(frames(1), [LEFT_STICK]);
+            add_live_mouse_wheel(-1.0, 0.0, false);
+            assert_eq!(frames(2), [LEFT_STICK | DOWN_NOTCH, LEFT_STICK]);
         },
     );
 }

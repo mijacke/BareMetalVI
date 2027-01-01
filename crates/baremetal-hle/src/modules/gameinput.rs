@@ -1178,11 +1178,22 @@ pub fn add_live_mouse_motion(dx: f64, dy: f64) {
 /// The wheel turned by (`dx`, `dy`) notches in the host window. A notch counts 120, the
 /// Windows wheel step.
 pub fn add_live_mouse_wheel(dx: f64, dy: f64, momentum: bool) {
+    turn_wheel(dx, dy, momentum, mouse_look::MouseLook::scroll);
+}
+
+/// As [`add_live_mouse_wheel`], for a trackpad or a smooth mouse (`NSEvent.hasPreciseScrollingDeltas`), which tells of
+/// a finger's way in many small events.
+pub fn add_live_mouse_swipe(dx: f64, dy: f64, momentum: bool) {
+    turn_wheel(dx, dy, momentum, mouse_look::MouseLook::swipe);
+}
+
+fn turn_wheel(dx: f64, dy: f64, momentum: bool, turn: fn(&mut mouse_look::MouseLook, f64)) {
     let mut mouse = lock(&LIVE_MOUSE);
     mouse.raw.wheel_x = mouse.raw.wheel_x.saturating_add((dx * 120.0).round() as i64);
     mouse.raw.wheel_y = mouse.raw.wheel_y.saturating_add((dy * 120.0).round() as i64);
     if !momentum && mouse_look_on() {
-        mouse.look.scroll(dy);
+        // Guess: with Shift held macOS gives the wheel's way as `dx`, its sign kept (#1245).
+        turn(&mut mouse.look, if dy != 0.0 { dy } else { dx });
     }
 }
 

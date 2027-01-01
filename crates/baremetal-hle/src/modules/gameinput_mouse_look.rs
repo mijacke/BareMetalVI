@@ -1,16 +1,30 @@
-//! Map relative window mouse input to the stand-in gamepad (#611). The clicks wait for the title as the keys
-//! do ([`super::press`], #1245).
+//! Map relative window mouse input to the stand-in gamepad (#611). The clicks and the wheel's notches wait for the title
+//! as the keys do ([`super::press`], #1245).
+
+use std::collections::VecDeque;
 
 use super::press::Memory;
+use super::slow::LATCH_HOLD;
 use super::{KeyState, LEFT_SHOULDER, MOUSE_LEFT, MOUSE_RIGHT, PadState, RIGHT_SHOULDER};
+
+/// The most notches of the wheel that wait. Each takes the title two reads, so a wheel left spinning stops about a
+/// second after the hand does.
+const NOTCHES: usize = 8;
+/// How far a finger goes for one notch, in AppKit's `deltaY`. A guess (#1245).
+const SWIPE: f64 = 5.0;
 
 pub(super) struct MouseLook {
     dx: f64,
     dy: f64,
     /// The buttons, each under its `GameInput` bit.
     clicks: Memory,
-    wheel: u32,
-    last_wheel: u32,
+    /// The notches the title has not read, in turn: the shoulder each presses.
+    wheel: VecDeque<u32>,
+    /// The notch in the last reading, 0 for none, and since when (µs).
+    notch: u32,
+    notch_at: Option<u64>,
+    /// A finger's way since the last notch it made.
+    swipe: f64,
 }
 
 fn bits(buttons: &[KeyState]) -> u32 {
@@ -25,8 +39,10 @@ impl MouseLook {
             dx: 0.0,
             dy: 0.0,
             clicks: Memory::new(),
-            wheel: 0,
-            last_wheel: 0,
+            wheel: VecDeque::new(),
+            notch: 0,
+            notch_at: None,
+            swipe: 0.0,
         }
     }
 
@@ -46,11 +62,33 @@ impl MouseLook {
         self.clicks.set(state, down);
     }
 
+    /// The wheel turned by a notch, away from the player if `dy` is over 0. macOS makes `dy` larger the faster the
+    /// wheel turns, and smaller than 1 for a slow one: an event is one notch.
     pub(super) fn scroll(&mut self, dy: f64) {
-        if dy > 0.0 {
-            self.wheel |= LEFT_SHOULDER;
+        let shoulder = if dy > 0.0 {
+            LEFT_SHOULDER
         } else if dy < 0.0 {
-            self.wheel |= RIGHT_SHOULDER;
+            RIGHT_SHOULDER
+        } else {
+            return;
+        };
+        if self.wheel.len() < NOTCHES {
+            self.wheel.push_back(shoulder);
+        }
+    }
+
+    /// A finger on a trackpad or a smooth mouse moved by `dy`, in many small events: a notch for each [`SWIPE`].
+    pub(super) fn swipe(&mut self, dy: f64) {
+        if !dy.is_finite() {
+            return;
+        }
+        if dy * self.swipe < 0.0 {
+            self.swipe = 0.0;
+        }
+        self.swipe += dy;
+        if self.swipe.abs() >= SWIPE {
+            self.scroll(self.swipe);
+            self.swipe %= SWIPE;
         }
     }
 
@@ -65,12 +103,8 @@ impl MouseLook {
         let dx = std::mem::take(&mut self.dx);
         let dy = std::mem::take(&mut self.dy);
         let buttons = bits(&self.clicks.read(now));
-        // A repeat of the same shoulder needs a released reading between presses.
-        let wheel = self.wheel & !self.last_wheel;
-        self.wheel &= !wheel;
-        self.last_wheel = wheel;
         let pad = PadState {
-            buttons: wheel,
+            buttons: self.turn(now),
             left_trigger: f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
             right_trigger: f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
             right_x: (dx * sensitivity).clamp(-1.0, 1.0) as f32,
@@ -80,11 +114,30 @@ impl MouseLook {
         (pad, buttons, (dx as f32, dy as f32))
     }
 
-    fn drop_travel(&mut self) {
-        (self.dx, self.dy, self.wheel) = (0.0, 0.0, 0);
+    /// The wheel's shoulder for a read at `now`. Two notches the same way need a released reading between them.
+    fn turn(&mut self, now: u64) -> u32 {
+        let holds = |at: u64| now.saturating_sub(at) < LATCH_HOLD;
+        if self.notch_at.is_some_and(holds) {
+            return self.notch;
+        }
+        let next = self.wheel.front().copied().unwrap_or(0);
+        let next = if next == self.notch { 0 } else { next };
+        if next != 0 {
+            self.wheel.pop_front();
+        }
+        if next != self.notch {
+            self.notch = next;
+            self.notch_at = Some(now);
+        }
+        next
     }
 
-    /// A physical pad is in use: the mouse's travel and the clicks that wait are dropped, a button held stays held.
+    fn drop_travel(&mut self) {
+        (self.dx, self.dy, self.swipe) = (0.0, 0.0, 0.0);
+        self.wheel.clear();
+    }
+
+    /// A physical pad is in use: the mouse's travel, clicks and notches are dropped, a button held stays held.
     pub(super) fn give_way(&mut self) {
         self.drop_travel();
         self.clicks.settle();
@@ -94,6 +147,7 @@ impl MouseLook {
     pub(super) fn clear(&mut self) {
         self.drop_travel();
         self.clicks.forget(|_| false);
+        self.notch_at = None;
     }
 }
 
@@ -174,6 +228,43 @@ mod tests {
         mouse.click(MOUSE_LEFT);
         let shots: [f32; 5] = std::array::from_fn(|_| mouse.sample(0.025).left_trigger);
         assert_eq!(shots, [1.0, 0.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn every_notch_is_read_in_turn_and_a_spinning_wheel_stops() {
+        let mut mouse = Reader::new();
+        for dy in [1.0, 0.1, 3.5, -1.0] {
+            mouse.0.scroll(dy);
+        }
+        let (up, down) = (LEFT_SHOULDER, RIGHT_SHOULDER);
+        assert_eq!(mouse.shoulders(), [up, 0, up, 0, up, down, 0]);
+        // A title that reads twice in a frame sees the notch in both, and still once.
+        mouse.0.scroll(1.0);
+        mouse.0.scroll(1.0);
+        let at = mouse.1 + FRAME;
+        let seen = [0, 2, 62, 64, 124, 126, 186]
+            .map(|ms| mouse.0.sample(at + ms * 1_000, 0.025).0.buttons);
+        assert_eq!(seen, [up, up, 0, 0, up, up, 0]);
+        mouse.1 = at + 186_000;
+        for _ in 0..100 {
+            mouse.0.scroll(-1.0);
+        }
+        let turns: [u32; 40] = mouse.shoulders();
+        assert_eq!(turns.iter().filter(|&&turn| turn == down).count(), NOTCHES);
+    }
+
+    #[test]
+    fn a_swipe_is_a_notch_for_its_length_and_not_for_each_event() {
+        let mut mouse = Reader::new();
+        for _ in 0..30 {
+            mouse.0.swipe(0.4);
+        }
+        assert_eq!(mouse.shoulders(), [LEFT_SHOULDER, 0, LEFT_SHOULDER, 0, 0]);
+        // Back again the way starts anew.
+        mouse.0.swipe(-4.0);
+        assert_eq!(mouse.shoulders(), [0]);
+        mouse.0.swipe(-1.0);
+        assert_eq!(mouse.shoulders(), [RIGHT_SHOULDER, 0]);
     }
 
     #[test]
