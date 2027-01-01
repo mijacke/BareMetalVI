@@ -26,8 +26,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use baremetal_formats::gfx;
 
 use super::{
-    Exported, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style, font::Fonts,
-    icon_class, icon_number, with_alternates,
+    Exported, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style, census,
+    font::Fonts, icon_class, icon_number, with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -598,6 +598,7 @@ unsafe fn keep(memory: &InMemory) {
             }
         }
         if !redrawn.is_empty() {
+            census::movie_read(original);
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
@@ -752,6 +753,7 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
     name.strip_prefix(ICON_CLASS)?;
+    census::icon_looked_up(name);
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
     // Each icon the title shows is logged once, with the time, to learn which icon a prompt uses (the hotwire's).
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

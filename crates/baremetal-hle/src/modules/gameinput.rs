@@ -35,6 +35,10 @@ mod bind;
 mod play;
 #[path = "gameinput_bound.rs"]
 mod bound;
+#[path = "gameinput_press.rs"]
+mod press;
+#[path = "gameinput_ramp.rs"]
+mod ramp;
 #[path = "gameinput_camera.rs"]
 pub mod camera;
 #[path = "gameinput_labels.rs"]

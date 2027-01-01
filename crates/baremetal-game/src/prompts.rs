@@ -27,6 +27,8 @@ use baremetal_formats::gfx::{
 };
 
 #[cfg(target_os = "macos")]
+pub mod census;
+#[cfg(target_os = "macos")]
 mod font;
 #[cfg(target_os = "macos")]
 pub mod hook;

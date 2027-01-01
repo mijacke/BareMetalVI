@@ -101,6 +101,7 @@ pub unsafe fn install(base: usize, size: usize) -> Result<()> {
     }
     BASE.store(base, Release);
     button_hints::choose(hints);
+    crate::mac_layout::use_letters();
     // The controls file's keys where there is one, else the fixed table's.
     let (play, menu) = baremetal_hle::modules::gameinput::bound_keys()
         .unwrap_or_else(|| bound_keys(baremetal_hle::modules::gameinput::mouse_look_on()));
