@@ -131,7 +131,7 @@ impl Slow {
         if on(baremetal_core::switches::INPUT_LATCH) {
             tracing::info!(
                 hold_ms = LATCH_HOLD / 1000,
-                "input latch: presses and releases between two readings show in the next (BAREMETAL_INPUT_LATCH)"
+                "input latch: a controller's presses and releases between two readings show in the next (BAREMETAL_INPUT_LATCH)"
             );
             slow.latch = Some(LATCH_HOLD);
         }

@@ -1,7 +1,8 @@
 //! The memory of presses (#1245). The title reads its input once a frame, 14 to 18 times a second on a slow Mac, so a key
 //! or mouse button can go down and up between two reads. Each change waits here, from the event in the window on, until
 //! a read has shown it, and one read shows one change of a key: two quick taps are a press, a release, a press and a
-//! release, in four reads.
+//! release, in four reads. Each key waits by itself: two keys tapped one after the other between two reads are shown
+//! together.
 //!
 //! The keys are kept as keys, before any layout, so a stick, a trigger and a key that acts once all get them. The title
 //! reads the pad and the keyboard apart, so each has a memory of its own. Polls look at a memory; only a read changes
