@@ -46,12 +46,31 @@ impl Bound {
             buttons: self.play.bindings.remap(live.buttons),
             ..live
         };
-        self.pad(down, pressed, PadState::default(), buttons, (0.0, 0.0), now)
+        self.make(down, pressed, PadState::default(), buttons, (0.0, 0.0), now)
     }
 
     /// The pad at a title read: as [`Self::poll`], with the mouse's `sample` (its stick, its clicks and its wheel)
-    /// and its travel `motion` since the last read.
+    /// and its travel `motion` since the last read. Called once for each read, as the camera counts them.
     pub(super) fn pad(
+        &mut self,
+        down: &[u8],
+        pressed: &[u8],
+        mut sample: PadState,
+        buttons: u32,
+        motion: (f32, f32),
+        now: u64,
+    ) -> PadState {
+        // While the mouse is the camera itself it is not the stick's.
+        let taken = camera::takes(now);
+        if taken {
+            (sample.right_x, sample.right_y) = (0.0, 0.0);
+        }
+        let pad = self.make(down, pressed, sample, buttons, motion, now);
+        camera::title_read(taken, (pad.right_x, pad.right_y), now);
+        pad
+    }
+
+    fn make(
         &mut self,
         down: &[u8],
         pressed: &[u8],
@@ -92,21 +111,10 @@ impl Bound {
         } else {
             0
         });
-        // While the title asks for its look input the mouse is the camera itself, and not the stick's.
-        let bindings = &self.play.bindings;
-        let (camera, invert_y) = (
-            bindings.option("mouse_camera") != 0.0,
-            bindings.option("invert_y") != 0.0,
-        );
-        let stick = if camera && camera::live(now) {
-            (0.0, 0.0)
-        } else {
-            (sample.right_x, sample.right_y)
-        };
         let mouse = PadState {
             buttons: wheel,
-            right_x: stick.0,
-            right_y: stick.1,
+            right_x: sample.right_x,
+            right_y: sample.right_y,
             ..PadState::default()
         };
         let title = TITLE_STATE
@@ -115,8 +123,14 @@ impl Bound {
         let (mut pad, look) = self
             .play
             .apply_pressed(mouse, &down, pressed, title, motion, now);
-        camera::set_look(camera, look.paused, look.speed, invert_y);
-        let modes = self.play.bindings.option("title_modes") != 0.0;
+        let bindings = &self.play.bindings;
+        let modes = bindings.option("title_modes") != 0.0;
+        camera::set_look(
+            bindings.option("mouse_camera") != 0.0,
+            look.paused || (modes && !title.playing),
+            look.speed,
+            bindings.option("invert_y") != 0.0,
+        );
         pad.left_x = self.steer.step(pad.left_x, modes && title.driving, now);
         merge_pad(self.live, pad)
     }
@@ -158,12 +172,16 @@ mod tests {
 
     const FOOT: u8 = 0;
     const WHEEL: u8 = 1;
+    const MAP: u8 = 2;
+    const MENUS: u8 = 3;
     static PLACE: AtomicU8 = AtomicU8::new(FOOT);
 
     fn title() -> TitleState {
         let place = PLACE.load(Ordering::Relaxed);
         TitleState {
             driving: place == WHEEL,
+            map: place == MAP,
+            playing: place != MENUS,
             ..TitleState::default()
         }
     }
@@ -175,6 +193,195 @@ mod tests {
             live: PadState::default(),
             steer: ramp::Steer::default(),
         }
+    }
+
+    /// A title as far as the mouse knows it: it reads the pad at the start of each frame, and asks for its look input
+    /// only if the right stick was at rest then and there is a camera in the scene.
+    struct Title {
+        bound: Bound,
+        now: u64,
+        /// The cameras in the scene, each with what it has turned.
+        cameras: Vec<f32>,
+        /// The mouse's travel since the last read.
+        travel: f32,
+        /// The furthest the right stick was off its middle.
+        stick: f32,
+    }
+
+    impl Title {
+        fn new(layout: &str) -> Title {
+            camera::hooked();
+            Title {
+                bound: bound(layout),
+                now: 1_000_000,
+                cameras: vec![0.0],
+                travel: 0.0,
+                stick: 0.0,
+            }
+        }
+
+        /// A frame of `ms`, with `keys` held and the hand moving right by `counts` every 4 ms.
+        fn frame(&mut self, ms: u64, keys: &[u8], counts: u16) -> PadState {
+            let travel = std::mem::take(&mut self.travel);
+            let sample = PadState {
+                right_x: (travel * 0.025).clamp(-1.0, 1.0),
+                ..PadState::default()
+            };
+            let pad = self
+                .bound
+                .pad(keys, &[], sample, 0, (travel, 0.0), self.now);
+            self.stick = self.stick.max(pad.right_x.hypot(pad.right_y));
+            if (pad.right_x, pad.right_y) == (0.0, 0.0) {
+                let title_ms = (self.now / 1000) as u32;
+                for (i, turned) in self.cameras.iter_mut().enumerate() {
+                    // The second camera of a frame asks long after the first.
+                    let at = self.now + (1 + 15 * i as u64) * 1000;
+                    *turned += camera::asked_at(0x1_0000 * (i + 1), title_ms, at)
+                        .map_or(0.0, |turn| turn.dx * turn.speed);
+                }
+            }
+            for _ in 0..ms {
+                self.now += 1000;
+                if self.now.is_multiple_of(4_000) {
+                    camera::add_motion_at(f64::from(counts), 0.0, self.now);
+                    self.travel += f32::from(counts);
+                }
+                if self.now.is_multiple_of(8_000) {
+                    self.bound.poll(keys, &[], PadState::default(), 0, self.now);
+                }
+            }
+            pad
+        }
+
+        /// The same sweep of the hand, 2,400 counts in 2.4 seconds, over frames of `lengths` in turn, and a few frames
+        /// after it with the hand at rest. What each camera turned, and the furthest the stick was off its middle.
+        fn sweep(&mut self, lengths: &[u64]) -> (Vec<f32>, f32) {
+            self.cameras.fill(0.0);
+            self.stick = 0.0;
+            let mut left = 2_400;
+            for &ms in lengths.iter().cycle() {
+                let ms = ms.min(left);
+                self.frame(ms, &[], 4);
+                left -= ms;
+                if left == 0 {
+                    break;
+                }
+            }
+            for _ in 0..3 {
+                self.frame(60, &[], 0);
+            }
+            (self.cameras.clone(), self.stick)
+        }
+    }
+
+    #[test]
+    fn the_same_sweep_turns_the_camera_the_same_whatever_the_frames_last() {
+        if !alone("the_same_sweep_turns_the_camera_the_same_whatever_the_frames_last") {
+            return;
+        }
+        let mut title = Title::new("layout = pc");
+        title.frame(60, &[], 0);
+        for lengths in [
+            &[16][..],
+            &[60],
+            &[62],
+            &[100],
+            &[170],
+            &[330],
+            // One long frame, and a few, while the hand goes on: textures stream in.
+            &[
+                60, 60, 60, 60, 60, 60, 60, 60, 300, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60,
+                60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60,
+            ],
+            &[16, 16, 300, 16, 16, 330, 60, 170],
+        ] {
+            let (turned, stick) = title.sweep(lengths);
+            assert_eq!(turned, [2_400.0], "frames of {lengths:?} ms");
+            assert_eq!(stick, 0.0, "frames of {lengths:?} ms");
+        }
+        // Two cameras, as the title goes from one to the other: each turns as far.
+        title.cameras.push(0.0);
+        for lengths in [&[16][..], &[62], &[170], &[330]] {
+            let (turned, stick) = title.sweep(lengths);
+            assert_eq!(turned, [2_400.0; 2], "frames of {lengths:?} ms");
+            assert_eq!(stick, 0.0, "frames of {lengths:?} ms");
+        }
+    }
+
+    #[test]
+    fn the_view_does_not_jump_after_a_menu_or_the_map() {
+        if !alone("the_view_does_not_jump_after_a_menu_or_the_map") {
+            return;
+        }
+        let mut title = Title::new("layout = pc");
+        for _ in 0..10 {
+            title.frame(64, &[], 4);
+        }
+        for place in [MENUS, MAP] {
+            title.cameras.fill(0.0);
+            title.stick = 0.0;
+            PLACE.store(place, Ordering::Relaxed);
+            for _ in 0..8 {
+                title.frame(64, &[], 4);
+            }
+            assert_eq!(title.cameras, [0.0]);
+            // In a menu the mouse is the stick, as it was; on the map it is neither.
+            assert_eq!(title.stick, if place == MENUS { 1.0 } else { 0.0 });
+            // Back in play with the hand still: nothing is left over.
+            title.frame(64, &[], 0);
+            PLACE.store(FOOT, Ordering::Relaxed);
+            title.frame(64, &[], 0);
+            title.frame(64, &[], 0);
+            assert_eq!(title.cameras, [0.0]);
+            // And the next move turns the camera, all of it.
+            title.stick = 0.0;
+            title.frame(64, &[], 4);
+            title.frame(64, &[], 0);
+            assert_eq!((title.cameras[0], title.stick), (64.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn after_a_cutscene_a_moving_hand_has_the_camera_again() {
+        if !alone("after_a_cutscene_a_moving_hand_has_the_camera_again") {
+            return;
+        }
+        let mut title = Title::new("layout = pc");
+        title.frame(64, &[], 4);
+        title.cameras.clear();
+        for _ in 0..30 {
+            title.frame(64, &[], 4);
+        }
+        assert_eq!(title.stick, 1.0, "no camera asks: the stick has the mouse");
+        title.cameras.push(0.0);
+        for _ in 0..10 {
+            title.frame(64, &[], 4);
+        }
+        title.cameras.fill(0.0);
+        title.stick = 0.0;
+        for _ in 0..10 {
+            title.frame(64, &[], 4);
+        }
+        assert_eq!((title.cameras[0], title.stick), (640.0, 0.0));
+    }
+
+    #[test]
+    fn the_camera_keys_held_leave_no_travel_behind() {
+        if !alone("the_camera_keys_held_leave_no_travel_behind") {
+            return;
+        }
+        // With the mouse flying (the default) I, J, K and L do nothing, on foot too.
+        let mut title = Title::new("layout = pc\nflight_mouse = 0");
+        title.frame(64, &[], 0);
+        for _ in 0..20 {
+            assert_eq!(title.frame(64, b"L", 4).right_x, 1.0);
+        }
+        title.frame(64, b"L", 0);
+        title.stick = 0.0;
+        // Let go: the mouse is the camera at the first read.
+        title.frame(64, &[], 4);
+        title.frame(64, &[], 0);
+        assert_eq!((title.cameras[0], title.stick), (64.0, 0.0));
     }
 
     #[test]

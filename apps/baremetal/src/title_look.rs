@@ -43,7 +43,9 @@ const LOOK_OBJECTS: [(usize, usize, u32); 2] = [
     (0x6ca_e578, 0x65a_e0b0, 0x416_7430),
 ];
 const TABLE_METHOD_AT: usize = 24;
-/// The title's clock in milliseconds, which the block's "looked lately" time is taken from.
+/// The title's clock in milliseconds, which the block's "looked lately" time is taken from. That it stands still within
+/// a frame, so that it tells the cameras of one frame, is a guess (#1245); the camera's line in the log counts what
+/// speaks against it.
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 /// Radians a mouse count at speed 1.
 const CAMERA_SENS: f32 = 0.0015;
@@ -93,6 +95,9 @@ unsafe fn camera_unknown(image: &NativeImage) -> Option<&'static str> {
             return Some(place.what);
         }
     }
+    if ENGINE_TIME_MS + size_of::<u32>() > size {
+        return Some("the title's clock");
+    }
     let points = |at: usize, to: usize| {
         // SAFETY: inside the mapped image (checked first).
         at + 8 <= size
@@ -128,7 +133,9 @@ unsafe extern "C" fn look_method<const I: usize>(c: *mut Cpu) {
             "controls: the title asks for its look input; the mouse can turn the camera"
         );
     }
-    let Some(turn) = gameinput::camera::asked(block as usize) else {
+    // SAFETY: the title's clock, inside the mapped image ([`camera_unknown`]).
+    let now_ms = unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() };
+    let Some(turn) = gameinput::camera::asked(block as usize, now_ms) else {
         return;
     };
     static TURNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -141,13 +148,9 @@ unsafe extern "C" fn look_method<const I: usize>(c: *mut Cpu) {
             "controls: the mouse turned the camera"
         );
     }
-    // SAFETY: `block` is the look function's block, which it has just filled; the clock is the image's data.
+    // SAFETY: `block` is the look function's block, which it has just filled.
     unsafe {
-        turn_block(
-            block as *mut u8,
-            turn,
-            ((base + ENGINE_TIME_MS) as *const u32).read_unaligned(),
-        );
+        turn_block(block as *mut u8, turn, now_ms);
         // "Yes": the title then marks the block as looked with if the heading or the pitch is past its threshold.
         (*c).r[0] = ((*c).r[0] & !0xff) | 1;
     }
