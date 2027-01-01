@@ -515,13 +515,14 @@ static int pendingSilentMode = -1;
     [alert beginSheetModalForWindow:self.window completionHandler:nil];
 }
 
-// While the program is locked: says so, with the text that would have been opened, to copy. NO if it is not.
+// While the program is locked: says so, and copies the text that would have been opened. NO if it is not.
 - (BOOL)refusedWithText:(NSString *)text {
     if (!bm_program_locked()) return NO;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Not available while FSR 4 is on";
-    alert.informativeText = text ? @"You can copy this and open it yourself:" : @"Turn FSR 4 off and start the game again to change this.";
+    alert.informativeText = text ? @"This is on the clipboard now. Open it yourself:" : @"Turn FSR 4 off and start the game again to change this.";
     if (text) {
+        copyText(text); // the program has no Edit menu to copy it with
         NSTextField *field = [NSTextField wrappingLabelWithString:text];
         field.selectable = YES;
         field.preferredMaxLayoutWidth = 260;

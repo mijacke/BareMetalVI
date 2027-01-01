@@ -1,7 +1,7 @@
 #!/bin/bash
 # Game-free check of the View menu's "Edit Controls…" (apps/baremetal/src/launcher_settings.m): it opens a plain
 # file, in TextEdit, or nothing. Run: /bin/bash tools/macos/tests/edit-controls.sh
-# What macOS would open is only written down: no program is started and no window is shown.
+# What macOS would open is only written down: no program is started, no window is shown, the clipboard is not touched.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 dir=$(mktemp -d "${TMPDIR:-/tmp}/edit-controls.XXXXXX")
@@ -28,6 +28,7 @@ void bm_button_hints_set(int choice) { (void)choice; }
 // What macOS answers, and what it was asked to do.
 static NSURL *editor;
 static NSWindow *gameWindow;
+static NSPasteboard *clipboard;
 static NSMutableArray<NSString *> *done;
 
 static void stand(Class class, NSString *method, id block) {
@@ -55,6 +56,8 @@ int main(int argc, const char *argv[]) {
         NSString *folder = @(argv[1]);
         gameWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 10, 10) styleMask:NSWindowStyleMaskBorderless
                                                    backing:NSBackingStoreBuffered defer:YES];
+        clipboard = [NSPasteboard pasteboardWithUniqueName];
+        stand(object_getClass(NSPasteboard.class), @"generalPasteboard", ^NSPasteboard *(id class) { (void)class; return clipboard; });
         stand(NSWorkspace.class, @"URLForApplicationWithBundleIdentifier:", ^NSURL *(id workspace, NSString *name) {
             (void)workspace;
             return [name isEqualToString:@"com.apple.TextEdit"] ? editor : [NSURL fileURLWithPath:@"/other.app"];
@@ -113,6 +116,11 @@ int main(int argc, const char *argv[]) {
         locked = 1;
         controls = file.fileSystemRepresentation;
         expect(@"with the program locked", YES, @[@"told controls.txt"]);
+        if (![[clipboard stringForType:NSPasteboardTypeString] isEqualToString:file]) {
+            failures++;
+            fprintf(stderr, "FAIL: the path is not on the clipboard\n");
+        }
+        [clipboard releaseGlobally];
         if (failures == 0) puts("edit-controls: ok");
         return failures != 0;
     }
