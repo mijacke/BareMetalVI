@@ -2177,7 +2177,8 @@ mod tests {
     /// A letter is the key at that letter's place on a US keyboard.
     #[test]
     fn letters_go_by_place() {
-        let places = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6];
+        // The places that the key caps ask macOS about, so a cap and a binding mean the same key.
+        let places = crate::mac_layout::PLACES;
         let keys = Keys::new(true, false);
         for (code, vk) in places.into_iter().zip(b'A'..=b'Z') {
             // What a layout with Y and Z swapped types, and one with Q and A.
