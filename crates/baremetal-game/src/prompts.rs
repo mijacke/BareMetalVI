@@ -67,7 +67,7 @@ impl Style {
         let keys = BOUND_KEYS.get();
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
-            Self::MenuKeys => key_caps_with_bound(movie, keys.map(|k| k.menu.as_slice()), glyph),
+            Self::MenuKeys => draw_keys(movie, keys.map(|k| k.menu.as_slice()), glyph, Gauges::Own),
             Self::DriveKeys => key_caps_with_bound(movie, keys.map(|k| k.drive.as_slice()), glyph),
             Self::FlightKeys => {
                 key_caps_with_bound(movie, keys.map(|k| k.flight.as_slice()), glyph)
@@ -1046,7 +1046,9 @@ pub(crate) fn key_caps(
         movie,
         labels.map(|k| k.play.as_slice()),
         glyph,
-        labels.and_then(|k| k.right_drag),
+        Gauges::Keys {
+            drag: labels.and_then(|k| k.right_drag),
+        },
     )
 }
 
@@ -1055,29 +1057,45 @@ fn key_caps_with_bound(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    draw_keys(movie, bound, glyph, None)
+    draw_keys(movie, bound, glyph, Gauges::Keys { drag: None })
 }
 
-/// As [`key_caps_with_bound`], with `drag` on the right stick's gauge (icon
-/// 26). Only the on-foot look has it so; in the others that icon is the
-/// hotwire's, and its own probe ([`GAUGE_PROBES`]) picks the look that fits.
+/// What the hotwire's four icons ([`SPIN_ICONS`]) show in a look.
+#[derive(Clone, Copy)]
+enum Gauges {
+    /// The spin key, and with `drag` that key on the right stick's gauge (icon
+    /// 26). Only the on-foot look has it so; in the others that icon is the
+    /// hotwire's, and its own probe ([`GAUGE_PROBES`]) picks the look that fits.
+    Keys { drag: Option<u8> },
+    /// The title's pictures: in menus and on the map neither key does anything.
+    Own,
+}
+
+/// As [`key_caps_with_bound`], with the hotwire's icons as `gauges` says.
 fn draw_keys(
     movie: &[u8],
     bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
-    drag: Option<u8>,
+    gauges: Gauges,
 ) -> Result<Vec<u8>, Refusal> {
-    let gauge_label = |number| {
-        drag.filter(|_| number == RIGHT_GAUGE)
+    let gauge_label = |number| match gauges {
+        Gauges::Keys { drag } => drag
+            .filter(|_| number == RIGHT_GAUGE)
             .and_then(key_label)
-            .or_else(|| spin_label(number))
+            .or_else(|| spin_label(number)),
+        Gauges::Own => None,
+    };
+    // The controls of an icon that this look may draw.
+    let drawn = |number| {
+        controls(number)
+            .filter(|_| !(matches!(gauges, Gauges::Own) && SPIN_ICONS.contains(&number)))
     };
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once; vector mouse icons need no glyphs.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for &(number, _) in &icons {
-        let Some(icon_controls) = controls(number) else {
+        let Some(icon_controls) = drawn(number) else {
             continue;
         };
         if let Some(key) = gauge_label(number) {
@@ -1116,7 +1134,7 @@ fn draw_keys(
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
-        let Some(icon_controls) = controls(*number) else {
+        let Some(icon_controls) = drawn(*number) else {
             continue;
         };
         let spin = gauge_label(*number);
@@ -2097,12 +2115,78 @@ mod tests {
                     letter.set(Some(ch));
                     square(ch)
                 },
-                Some(key),
+                super::Gauges::Keys { drag: Some(key) },
             )
             .unwrap();
             assert_eq!(letter.get(), Some(char::from(key)));
             assert_ne!(drawn, original);
         }
+    }
+
+    /// In menus and on the map the spin key, the drag key and the mouse do nothing, so the icons that have them
+    /// elsewhere keep the title's pictures. In a process of its own, as the keys are the process's.
+    #[test]
+    fn in_menus_the_hotwires_icons_and_the_right_stick_keep_their_pictures() {
+        const CHILD: &str = "TEST_MENU_ICONS_CHILD";
+        const NAME: &str =
+            "prompts::tests::in_menus_the_hotwires_icons_and_the_right_stick_keep_their_pictures";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        use super::{Style, fixtures};
+        use PadControl as C;
+        // As the bindings give them: on the map no key is the right stick's (0), at the wheel the mouse is.
+        let keys = |right: &[u8]| {
+            let stick = [
+                C::RightStickUp,
+                C::RightStickDown,
+                C::RightStickLeft,
+                C::RightStickRight,
+            ];
+            let mut keys = vec![
+                (C::A, vec![VK_RETURN]),
+                (C::LeftStickUp, vec![b'W']),
+                (C::LeftStickLeft, vec![b'A']),
+                (C::LeftStickDown, vec![b'S']),
+                (C::LeftStickRight, vec![b'D']),
+            ];
+            keys.extend(stick.map(|control| (control, right.to_vec())));
+            keys
+        };
+        super::use_spin_key(b'V');
+        assert!(super::use_bound_keys(super::KeyboardLabels {
+            right_drag: Some(b'R'),
+            play: keys(&[]),
+            menu: keys(&[0]),
+            drive: keys(&[]),
+            flight: keys(&[0]),
+        }));
+        let icons = known_icons();
+        let original = icon_movie(&icons);
+        // Whether the first shape of the icon is another than the title's.
+        let changed = |style: Style, number: u32| {
+            let movie = style.redraw(&original, &square).unwrap();
+            let own = fixtures::picture(100 * number as u16);
+            !movie.windows(own.len()).any(|bytes| bytes == own)
+        };
+        for number in [15, 17, 23, 26] {
+            assert!(changed(Style::DriveKeys, number), "icon {number}");
+            assert!(changed(Style::KeyCaps, number), "icon {number}");
+            assert!(!changed(Style::MenuKeys, number), "icon {number}");
+        }
+        for number in [21, 22, 24, 27, 28, 29] {
+            assert!(changed(Style::DriveKeys, number), "icon {number}");
+            assert!(!changed(Style::MenuKeys, number), "icon {number}");
+        }
+        assert!(changed(Style::MenuKeys, 30));
     }
 
     /// A live icon's code run by hand: as much of the script's machine as [`super::live_base`] writes for.

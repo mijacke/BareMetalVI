@@ -778,7 +778,8 @@ const GAUGE_SEEN_MS: u64 = 250;
 impl GaugeGroup {
     /// The look of the icon at `index` of [`GAUGE_PROBES`], asked at `now`,
     /// when the look picked is `style`. The on-foot look has the drag key on
-    /// the right gauge and the driving look the spin key, whatever the seat.
+    /// the right gauge and the driving look the spin key, whatever the seat. In
+    /// a menu and on the map neither key does anything, and its look has none.
     fn select(&self, index: usize, style: Option<Style>, now: u64) -> Option<Style> {
         if let Some(slot) = self.seen.get(index) {
             slot.store(now, Ordering::Relaxed);
@@ -786,7 +787,7 @@ impl GaugeGroup {
         }
         if !matches!(
             style,
-            Some(Style::KeyCaps | Style::DriveKeys | Style::FlightKeys | Style::MenuKeys)
+            Some(Style::KeyCaps | Style::DriveKeys | Style::FlightKeys)
         ) {
             return style;
         }
@@ -1308,8 +1309,14 @@ mod tests {
         assert_eq!(group.select(3, drag, 4), drag);
         group.select(1, drag, 5);
         assert_eq!(group.select(3, drag, 45), spin);
-        for pad in [None, Some(Style::PlayStation), Some(Style::Nintendo)] {
-            assert_eq!(group.select(3, pad, 46), pad);
+        // A menu's look is its own: no key of the hotwire's works there.
+        for own in [
+            None,
+            Some(Style::PlayStation),
+            Some(Style::Nintendo),
+            Some(Style::MenuKeys),
+        ] {
+            assert_eq!(group.select(3, own, 46), own);
         }
         assert_eq!(group.select(3, spin, 300), drag);
     }

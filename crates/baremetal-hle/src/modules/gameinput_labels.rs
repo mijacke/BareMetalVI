@@ -175,17 +175,13 @@ fn prompt_keys(bindings: &bind::Bindings, context: KeyContext, mouse: bool) -> P
             // In a menu the menu key is back, and `reload` does nothing.
             (Menu, C::Menu) => of(&["pause"]),
             (Menu, C::B) => of(&["cancel", "menu"]),
-            // The map shares these labels. There the scroll wheel has the triggers, and the mouse's buttons are not
-            // what the file binds them to.
+            // The map shares these labels, and there the scroll wheel has the triggers.
             (Menu, C::LeftTrigger | C::RightTrigger) => Vec::new(),
-            (Menu, _) => {
-                bound.retain(|key| !is_mouse_button(*key));
-                continue;
-            }
             _ => continue,
         };
     }
-    if !mouse {
+    // On the map the mouse's buttons are not what the file binds them to.
+    if !mouse || context == Menu {
         for (_, bound) in &mut keys {
             bound.retain(|key| !is_mouse_button(*key));
         }
@@ -197,10 +193,15 @@ fn prompt_keys(bindings: &bind::Bindings, context: KeyContext, mouse: bool) -> P
         (C::RightStickRight, "right_stick_right"),
     ] {
         let bound = match (context, mouse) {
+            // On the map nothing is the right stick.
+            (Menu, _) => vec![NO_KEY],
             // The mouse is the stick that flies, and the keys are not read.
             (Flight, _) if mouse_flies || !mouse => vec![NO_KEY],
             (_, true) => Vec::new(),
-            (_, false) => bindings.keys(action).to_vec(),
+            (_, false) => match stick(action) {
+                idle if idle.is_empty() => vec![NO_KEY],
+                keys => keys,
+            },
         };
         keys.push((control, bound));
     }
@@ -301,7 +302,8 @@ mod tests {
 
     #[test]
     fn prompts_follow_the_enabled_keyboard_and_mouse_bindings() {
-        let on_foot = |mouse| prompt_keys(&pc(""), KeyContext::Foot, mouse);
+        // I / J / K / L are the right stick only where the mouse does not fly.
+        let on_foot = |mouse| prompt_keys(&pc("flight_mouse = 0"), KeyContext::Foot, mouse);
         let (keys, mouse) = (on_foot(false), on_foot(true));
         assert_eq!(keys_of(&keys, C::Y), [b'F']);
         assert_eq!(keys_of(&keys, C::Right), [0x27, b'E']);
@@ -388,34 +390,30 @@ mod tests {
             "layout = pc\ncancel = none\nconfirm = none\npause = none",
             "layout = pc\nhandbrake = J\nhorn = Q\nradio_wheel = X\ndrive_gas = I\nheadlights = none",
             "layout = pc\naim_key = T, MOUSE2\nshoot_key = U, MOUSE1\nenter_vehicle = MOUSE4, F",
+            "layout = pc\ncancel = MOUSE4, BACKSPACE\npause = MOUSE5\nright_stick_up = O, I",
             "layout = pc\nkeyboard_driving = 0",
             "layout = pc\ntitle_modes = 0",
             "layout = classic",
         ] {
             let bindings = Bindings::parse(text);
-            for (title, context) in places {
-                for (control, keys) in prompt_keys(&bindings, context, true) {
+            // Without the mouse the right stick's keys are shown too.
+            for (mouse, (title, context)) in [true, false]
+                .into_iter()
+                .flat_map(|mouse| places.map(|place| (mouse, place)))
+            {
+                for (control, keys) in prompt_keys(&bindings, context, mouse) {
                     for key in keys.into_iter().filter(|&key| key != NO_KEY) {
                         let pad = held(&bindings, title, key);
                         assert!(
                             has(&pad, control),
-                            "{text:?} {title:?}: {key:#x} is not {control:?}"
+                            "{text:?} {title:?}, mouse {mouse}: {key:#x} is not {control:?}"
                         );
                         checked += 1;
                     }
                 }
             }
         }
-        assert!(checked > 1000, "{checked}");
-        // Without the mouse the right stick's keys are shown too.
-        let keys_only = pc("flight_mouse = 0");
-        for (title, context) in [(FOOT, KeyContext::Foot), (WHEEL, KeyContext::Drive)] {
-            let labels = prompt_keys(&keys_only, context, false);
-            for control in [C::RightStickUp, C::RightStickLeft] {
-                let key = keys_of(&labels, control)[0];
-                assert!(has(&held(&keys_only, title, key), control), "{control:?}");
-            }
-        }
+        assert!(checked > 2000, "{checked}");
     }
 
     #[test]
@@ -434,6 +432,18 @@ mod tests {
         assert!(keys_of(&menu, C::RightTrigger).is_empty());
         assert_eq!(keys_of(&menu, C::Menu), [b'P']);
         assert_eq!(keys_of(&menu, C::B), [0x08, 0x1B]);
+        // Nor is anything the right stick there: neither the mouse, whose picture an empty list is, nor a key.
+        for (text, mouse) in [("", true), ("", false), ("flight_mouse = 0", false)] {
+            let menu = labels(text, KeyContext::Menu, mouse);
+            assert_eq!(keys_of(&menu, C::RightStickUp), [NO_KEY], "{text} {mouse}");
+        }
+        // Without the mouse, and with it set to fly, I / J / K / L do nothing on foot and at the wheel either.
+        for context in [KeyContext::Foot, KeyContext::Drive] {
+            assert_eq!(
+                keys_of(&labels("", context, false), C::RightStickUp),
+                [NO_KEY]
+            );
+        }
         // The drag key needs the mouse.
         assert_eq!(key_labels(&pc(""), true).right_drag, Some(b'R'));
         assert_eq!(key_labels(&pc(""), false).right_drag, None);
