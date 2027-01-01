@@ -444,33 +444,31 @@ mod tests {
         assert_eq!(steer(&mut classic, b"D", none, 1, &mut now), [1.0]);
     }
 
-    /// A key's press as [`super::super::press`] hands it on: it stays down until a read has shown it, and each change
-    /// stays as it was shown for 15 ms.
-    #[derive(Default)]
-    struct Press {
-        shown: bool,
-        waiting: u8,
-        at: u64,
+    /// The key D in the memory of presses ([`super::super::press`]), and whether the hand holds it.
+    struct Press(super::super::press::Memory, bool);
+
+    impl Default for Press {
+        fn default() -> Self {
+            Press(super::super::press::Memory::new(), false)
+        }
     }
 
     impl Press {
         fn change(&mut self) {
-            self.waiting += 1;
+            self.1 = !self.1;
+            let key = super::super::KeyState {
+                virtual_key: b'D',
+                ..Default::default()
+            };
+            self.0.set(key, self.1);
         }
 
-        /// Whether the key is down for a poll at `now`.
-        fn look(&self, now: u64) -> bool {
-            self.shown ^ (self.waiting > 0 && now.saturating_sub(self.at) >= 15_000)
+        fn look(&mut self, now: u64) -> bool {
+            !self.0.look(now).is_empty()
         }
 
-        /// The same for a title read, which has then seen it.
         fn read(&mut self, now: u64) -> bool {
-            if self.look(now) != self.shown {
-                self.shown = !self.shown;
-                self.waiting -= 1;
-                self.at = now;
-            }
-            self.shown
+            !self.0.read(now).is_empty()
         }
     }
 
