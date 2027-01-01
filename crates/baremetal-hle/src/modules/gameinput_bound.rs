@@ -31,7 +31,13 @@ impl Bound {
     }
 
     /// The pad at a poll: the controller with the keys and the mouse buttons `buttons` (GameInput's bits) held.
-    pub(super) fn poll(&mut self, keys: &[KeyState], live: PadState, buttons: u32, now: u64) -> PadState {
+    pub(super) fn poll(
+        &mut self,
+        keys: &[KeyState],
+        live: PadState,
+        buttons: u32,
+        now: u64,
+    ) -> PadState {
         if let Some(bindings) = self.watcher.poll() {
             self.play.bindings = bindings;
         }
@@ -45,30 +51,65 @@ impl Bound {
 
     /// The pad at a title read: as [`Self::poll`], with the mouse's `sample` (its stick, its clicks and its wheel)
     /// and its travel `motion` since the last read.
-    pub(super) fn pad(&mut self, sample: PadState, buttons: u32, motion: (f32, f32), now: u64) -> PadState {
+    pub(super) fn pad(
+        &mut self,
+        sample: PadState,
+        buttons: u32,
+        motion: (f32, f32),
+        now: u64,
+    ) -> PadState {
         let mut down = self.down.clone();
-        let clicks = (if sample.left_trigger > 0.0 { MOUSE_LEFT } else { 0 })
-            | (if sample.right_trigger > 0.0 { MOUSE_RIGHT } else { 0 });
+        let clicks = (if sample.left_trigger > 0.0 {
+            MOUSE_LEFT
+        } else {
+            0
+        }) | (if sample.right_trigger > 0.0 {
+            MOUSE_RIGHT
+        } else {
+            0
+        });
         down.extend(
-            [(MOUSE_LEFT, 0x01), (MOUSE_RIGHT, 0x02), (MOUSE_MIDDLE, 0x04), (MOUSE_BUTTON4, 0x05), (MOUSE_BUTTON5, 0x06)]
-                .into_iter()
-                .filter(|b| (buttons | clicks) & b.0 != 0)
-                .map(|b| b.1),
+            [
+                (MOUSE_LEFT, 0x01),
+                (MOUSE_RIGHT, 0x02),
+                (MOUSE_MIDDLE, 0x04),
+                (MOUSE_BUTTON4, 0x05),
+                (MOUSE_BUTTON5, 0x06),
+            ]
+            .into_iter()
+            .filter(|b| (buttons | clicks) & b.0 != 0)
+            .map(|b| b.1),
         );
         // The bindings take the wheel as the d-pad's left and right.
-        let wheel = (if sample.buttons & LEFT_SHOULDER != 0 { LEFT } else { 0 })
-            | (if sample.buttons & RIGHT_SHOULDER != 0 { RIGHT } else { 0 });
+        let wheel = (if sample.buttons & LEFT_SHOULDER != 0 {
+            LEFT
+        } else {
+            0
+        }) | (if sample.buttons & RIGHT_SHOULDER != 0 {
+            RIGHT
+        } else {
+            0
+        });
         // While the title asks for its look input the mouse is the camera itself, and not the stick's.
         let bindings = &self.play.bindings;
-        let (camera, invert_y) = (bindings.option("mouse_camera") != 0.0, bindings.option("invert_y") != 0.0);
-        let stick = if camera && camera::live(now) { (0.0, 0.0) } else { (sample.right_x, sample.right_y) };
+        let (camera, invert_y) = (
+            bindings.option("mouse_camera") != 0.0,
+            bindings.option("invert_y") != 0.0,
+        );
+        let stick = if camera && camera::live(now) {
+            (0.0, 0.0)
+        } else {
+            (sample.right_x, sample.right_y)
+        };
         let mouse = PadState {
             buttons: wheel,
             right_x: stick.0,
             right_y: stick.1,
             ..PadState::default()
         };
-        let title = TITLE_STATE.get().map_or_else(TitleState::default, |read| read());
+        let title = TITLE_STATE
+            .get()
+            .map_or_else(TitleState::default, |read| read());
         let (pad, look) = self.play.apply(mouse, &down, title, motion, now);
         camera::set_look(camera, look.paused, look.speed, invert_y);
         merge_pad(self.live, pad)
