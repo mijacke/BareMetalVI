@@ -4,6 +4,8 @@
 //! names, writes solid vector shapes, and builds a copy of a movie with some
 //! of its shapes replaced. It does not read compressed (`CFX`) movies, and it
 //! does not interpret scripts, fonts, bitmaps or placement matrices.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::collections::HashMap;
 use std::ops::Range;

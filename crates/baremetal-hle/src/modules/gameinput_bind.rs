@@ -6,6 +6,8 @@
 //! (sprint on Space, the mouse buttons on the triggers, driving and flying keys). The file is written on the
 //! first run with every other line commented out. A line in it replaces that action's keys; `none` unbinds. An
 //! edit is taken up while the title runs.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::collections::HashMap;
 

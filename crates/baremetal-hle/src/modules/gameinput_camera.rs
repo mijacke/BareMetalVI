@@ -2,6 +2,8 @@
 //! the title to ask for its look input, and the host adds it to the heading and pitch the title read from the
 //! stick. While the title asks, the mouse is kept from the right stick. Ported from the Silvex engine
 //! (GPL-3.0-or-later, see NOTICE.md), where it follows earlier GPL-3.0-or-later projects.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

@@ -3,6 +3,8 @@
 //! Input reads the keys through it, and anything that shows a control to
 //! the player names the key from it, so both agree. It knows nothing of
 //! readings or devices.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 /// The Windows virtual key of Backspace.
 pub const VK_BACK: u8 = 0x08;

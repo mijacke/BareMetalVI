@@ -3,6 +3,8 @@
 //!
 //! Stands where the Windows GDI reader of the projects this was ported from stood (see
 //! NOTICE.md): the same `Fonts` and `Glyph`, another source of outlines.
+//!
+//! Origin of the interface: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::ffi::c_void;
 

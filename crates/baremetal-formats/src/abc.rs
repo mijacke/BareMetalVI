@@ -9,6 +9,8 @@
 //! initialiser start at depth `k + 2` and its constructor and methods at
 //! `k + 3`, each pushing one scope; the script that defines it starts at 1
 //! and pushes the global object and each ancestor.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 /// An ABC variable-length unsigned integer.
 pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {

@@ -1,5 +1,6 @@
 ; The pc layout: the Classic PC defaults of earlier GPL-3.0-or-later projects (see NOTICE.md).
 ; The aim zoom needs the title's camera, which the host does not have: the wheel changes weapon while aiming.
+; Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 scroll_zoom = 0
 move_up = W
 move_down = S

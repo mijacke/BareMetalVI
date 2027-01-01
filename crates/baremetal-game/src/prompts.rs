@@ -11,6 +11,8 @@
 //! movie to the title. The movie is recognised by its structure, and nothing
 //! of it is kept here. Live icon classes follow the selected device style
 //! each frame; animated prompts retain their original pictures.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

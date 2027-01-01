@@ -14,6 +14,8 @@
 //!
 //! Method and the two places of the supported build: the prompt port of WinMac by sahib453 and the WinMac
 //! contributors (https://github.com/sahib453/WinMac), by way of the Silvex engine (see NOTICE.md).
+//!
+//! Origin of the method: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering::*};

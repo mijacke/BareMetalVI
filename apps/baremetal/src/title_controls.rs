@@ -16,6 +16,8 @@
 //! stands in for both methods: called from that one place (the return address on the title's stack says so), it
 //! adds the mouse's travel to the block, whose address is in `rsi` there, and answers "yes" so that the title
 //! marks the block as looked with from the new values.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::path::Path;
 use std::sync::OnceLock;

@@ -30,3 +30,16 @@ https://github.com/sahib453/WinMac
 WinMac's notice adds this term under section 7 b) of the GPL, version 3: whoever passes on any of that code, in
 source or binary form, changed, translated or ported, keeps the two credit lines above in the NOTICE or README of
 what is passed on.
+
+Projects before WinMac (BAREMETAL_BUTTON_HINTS and BAREMETAL_CONTROLS_FILE)
+-------------------------------------------------------------------------
+WinMac's notice says that it took some files over from other GPL-3.0-or-later projects, that they are not its own
+work, and that the copyright of their authors is kept. Two of those files were ported here:
+
+    crates/winmac-game/src/prompts/font.rs: crates/baremetal-game/src/prompts/font.rs
+    crates/winmac-hle/src/modules/title_controls.rs: apps/baremetal/src/title_controls.rs
+
+A third, crates/winmac-loader/src/callhook.rs, belongs to the same feature in WinMac. It is not used here: this
+project reaches the title through its lifted calls.
+
+WinMac's notice does not name those projects, and neither does this one. WinMac's history says which they are.

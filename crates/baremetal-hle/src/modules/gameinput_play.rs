@@ -15,6 +15,8 @@
 //! - The mouse turns the camera itself ([`super::camera`], option `mouse_camera`) where the host knows the build.
 //!
 //! Not ported: the aim zoom, which changes the title's field of view.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::sync::LazyLock;
 

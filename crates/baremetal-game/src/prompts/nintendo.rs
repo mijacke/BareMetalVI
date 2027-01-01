@@ -2,6 +2,8 @@
 //!
 //! Switch Pro and paired Joy-Con labels for the title's positional console controls. Only the
 //! pictures change: SDL keeps supplying the same south/east/west/north input.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use baremetal_core::pad::PadControl;
 

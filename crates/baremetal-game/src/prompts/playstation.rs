@@ -15,6 +15,8 @@
 //! colour with no disc, and the direction pad
 //! four separate arrows, the pressed ones bright and the others dim. The
 //! sticks' directions keep their pictures.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};

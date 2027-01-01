@@ -20,6 +20,8 @@
 //! When a sprite only provides two shapes, the icon falls back cleanly to
 //! disjoint white inactive panels (`shapes[0]`) and neon-pink active highlight
 //! (`shapes[1]`), preserving negative-space divider seams between all panels.
+//!
+//! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
