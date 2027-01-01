@@ -48,9 +48,72 @@ impl Key {
             .is_some_and(|at| now.saturating_sub(at) < LATCH_HOLD)
     }
 
-    /// Drops the taps that wait, so that the next change shown is to what the key is now.
-    fn settle(&mut self) {
+    /// Presses not shown yet.
+    fn unseen(&self) -> u64 {
+        u64::from((self.waiting + u8::from(!self.shown)) / 2)
+    }
+
+    /// Drops the taps that wait, so that the next change shown is to what the key is now. Gives how many.
+    fn settle(&mut self) -> u64 {
+        let before = self.unseen();
         self.waiting %= 2;
+        before - self.unseen()
+    }
+}
+
+/// Presses and reads, for the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Counts {
+    /// Presses made, and those of them that were over before the title read them.
+    pub(super) seen: u64,
+    pub(super) short: u64,
+    /// Presses the title has read.
+    pub(super) handed: u64,
+    /// Presses dropped: as the window lost the keys or the mouse, and for any other reason (nobody read, too many
+    /// waited, a controller took over from the mouse).
+    pub(super) lost_focus: u64,
+    pub(super) dropped: u64,
+    /// Reads, the longest time between two (µs), and how often there was none for [`LATCH_MAX`].
+    pub(super) reads: u64,
+    pub(super) longest_gap: u64,
+    pub(super) pauses: u64,
+}
+
+impl Counts {
+    pub(super) const ZERO: Counts = Counts {
+        seen: 0,
+        short: 0,
+        handed: 0,
+        lost_focus: 0,
+        dropped: 0,
+        reads: 0,
+        longest_gap: 0,
+        pauses: 0,
+    };
+
+    pub(super) fn add(&mut self, other: Counts) {
+        self.seen += other.seen;
+        self.short += other.short;
+        self.handed += other.handed;
+        self.lost_focus += other.lost_focus;
+        self.dropped += other.dropped;
+        self.reads += other.reads;
+        self.longest_gap = self.longest_gap.max(other.longest_gap);
+        self.pauses += other.pauses;
+    }
+
+    pub(super) fn log(&self, when: &str) {
+        tracing::info!(
+            seen = self.seen,
+            shorter_than_a_read = self.short,
+            handed_out = self.handed,
+            dropped_on_focus_loss = self.lost_focus,
+            dropped_else = self.dropped,
+            reads = self.reads,
+            longest_gap_ms = self.longest_gap / 1000,
+            pauses = self.pauses,
+            "controls: presses {when}"
+        );
     }
 }
 
@@ -59,6 +122,7 @@ pub(super) struct Memory {
     keys: Vec<Key>,
     /// The last read, or the first look when there was none yet (µs).
     read: Option<u64>,
+    pub(super) counts: Counts,
 }
 
 impl Memory {
@@ -66,6 +130,7 @@ impl Memory {
         Memory {
             keys: Vec::new(),
             read: None,
+            counts: Counts::ZERO,
         }
     }
 
@@ -87,15 +152,21 @@ impl Memory {
         else {
             return;
         };
+        if down {
+            self.counts.seen += 1;
+        } else if key.waiting > 0 {
+            self.counts.short += 1;
+        }
         key.waiting += 1;
         if key.waiting > MOST {
             key.waiting -= 2;
+            self.counts.dropped += 1;
         }
     }
 
     /// Drops the taps that wait.
     pub(super) fn settle(&mut self) {
-        self.keys.iter_mut().for_each(Key::settle);
+        self.counts.dropped += self.keys.iter_mut().map(Key::settle).sum::<u64>();
     }
 
     /// The window lost the keys: those not held `elsewhere` are up, at once, and what waited is dropped.
@@ -106,7 +177,7 @@ impl Memory {
             }
             key.waiting += u8::from(key.down());
             key.at = None;
-            key.settle();
+            self.counts.lost_focus += key.settle();
         }
     }
 
@@ -141,8 +212,16 @@ impl Memory {
                 key.shown = !key.shown;
                 key.waiting -= 1;
                 key.at = Some(now);
+                self.counts.handed += u64::from(key.shown);
             }
         }
+        let gap = now.saturating_sub(self.read.unwrap_or(now));
+        if gap >= LATCH_MAX {
+            self.counts.pauses += 1;
+        } else {
+            self.counts.longest_gap = self.counts.longest_gap.max(gap);
+        }
+        self.counts.reads += 1;
         self.read = Some(now);
         shown
     }
@@ -275,6 +354,10 @@ mod tests {
                     (60, 120, false),
                     "{frame} ms, {seed}"
                 );
+                let counts = memory.counts;
+                assert_eq!((counts.seen, counts.handed), (60, 60));
+                assert_eq!((counts.dropped, counts.lost_focus), (0, 0));
+                assert_eq!(counts.longest_gap, frame * MS);
             }
         }
     }
@@ -298,6 +381,8 @@ mod tests {
             assert_eq!(codes(memory.held(ms * MS)), b"E");
             assert_eq!(codes(memory.read(ms * MS)), b"E");
         }
+        assert_eq!(memory.counts.handed, 2);
+        assert_eq!(memory.counts.short, 1);
     }
 
     #[test]
@@ -319,6 +404,9 @@ mod tests {
         tap(&mut memory, b'E');
         assert_eq!(codes(memory.read(5_062 * MS)), b"SE");
         assert_eq!(codes(memory.read(5_124 * MS)), b"S");
+        let counts = memory.counts;
+        assert_eq!((counts.seen, counts.handed, counts.dropped), (6, 3, 3));
+        assert_eq!((counts.pauses, counts.longest_gap), (1, 62 * MS));
     }
 
     #[test]
@@ -337,6 +425,7 @@ mod tests {
         assert_eq!(codes(keys.pad.read(63 * MS)), [0x0D]);
         assert_eq!(codes(keys.pad.read(125 * MS)), [0x0D]);
         assert_eq!(codes(keys.keyboard.read(125 * MS)), [0x0D]);
+        assert_eq!(keys.pad.counts.lost_focus, 2);
         // Up in the window, a key the script holds is still down.
         keys.event(key(0x0D), true);
         keys.event(key(0x0D), false);
@@ -356,5 +445,11 @@ mod tests {
             .filter(|frame| !memory.read(frame * 62 * MS).is_empty())
             .count();
         assert_eq!(presses, usize::from(MOST / 2));
+        let counts = memory.counts;
+        assert_eq!(
+            counts.seen,
+            counts.handed + counts.dropped,
+            "none unaccounted for"
+        );
     }
 }

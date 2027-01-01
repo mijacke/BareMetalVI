@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use super::press::Memory;
+use super::press::{Counts, Memory};
 use super::slow::LATCH_HOLD;
 use super::{KeyState, LEFT_SHOULDER, MOUSE_LEFT, MOUSE_RIGHT, PadState, RIGHT_SHOULDER};
 
@@ -72,8 +72,11 @@ impl MouseLook {
         } else {
             return;
         };
+        self.clicks.counts.seen += 1;
         if self.wheel.len() < NOTCHES {
             self.wheel.push_back(shoulder);
+        } else {
+            self.clicks.counts.dropped += 1;
         }
     }
 
@@ -124,6 +127,7 @@ impl MouseLook {
         let next = if next == self.notch { 0 } else { next };
         if next != 0 {
             self.wheel.pop_front();
+            self.clicks.counts.handed += 1;
         }
         if next != self.notch {
             self.notch = next;
@@ -132,22 +136,34 @@ impl MouseLook {
         next
     }
 
-    fn drop_travel(&mut self) {
+    fn drop_travel(&mut self) -> u64 {
         (self.dx, self.dy, self.swipe) = (0.0, 0.0, 0.0);
+        let waiting = self.wheel.len() as u64;
         self.wheel.clear();
+        waiting
     }
 
     /// A physical pad is in use: the mouse's travel, clicks and notches are dropped, a button held stays held.
     pub(super) fn give_way(&mut self) {
-        self.drop_travel();
+        self.clicks.counts.dropped += self.drop_travel();
         self.clicks.settle();
     }
 
     /// The window let go of the mouse: no button is held and nothing waits.
     pub(super) fn clear(&mut self) {
-        self.drop_travel();
+        self.clicks.counts.lost_focus += self.drop_travel();
         self.clicks.forget(|_| false);
         self.notch_at = None;
+    }
+
+    /// The clicks and notches since this was last asked. The title's reads are the keys' to count.
+    pub(super) fn take_counts(&mut self) -> Counts {
+        Counts {
+            reads: 0,
+            longest_gap: 0,
+            pauses: 0,
+            ..std::mem::take(&mut self.clicks.counts)
+        }
     }
 }
 
@@ -251,6 +267,9 @@ mod tests {
         }
         let turns: [u32; 40] = mouse.shoulders();
         assert_eq!(turns.iter().filter(|&&turn| turn == down).count(), NOTCHES);
+        let counts = mouse.0.take_counts();
+        assert_eq!((counts.seen, counts.handed, counts.dropped), (106, 14, 92));
+        assert_eq!(mouse.0.take_counts(), Counts::default());
     }
 
     #[test]
@@ -285,5 +304,8 @@ mod tests {
         mouse.0.motion(9.0, 9.0);
         mouse.0.clear();
         assert_eq!(mouse.0.sample(mouse.1 + 1, 0.025).0, PadState::default());
+        let counts = mouse.0.take_counts();
+        assert_eq!((counts.seen, counts.handed), (5, 1));
+        assert_eq!((counts.dropped, counts.lost_focus), (2, 2));
     }
 }

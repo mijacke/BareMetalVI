@@ -585,9 +585,14 @@ impl Hub {
         let hub = Hub::open(source);
         hub.poll();
         std::thread::spawn(move || {
+            let mut logged = Instant::now();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
+                if logged.elapsed() >= LOG_EVERY {
+                    logged = Instant::now();
+                    log_minute();
+                }
             }
         });
         hub
@@ -1116,6 +1121,33 @@ pub fn release_live_keys() {
 /// Whether virtual key `vk` is down in the host window now. A press that only waits for the title is not.
 pub fn is_live_key_down(vk: u8) -> bool {
     lock(&LIVE).is_down(vk)
+}
+
+/// How often the presses and reads go to the log.
+const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// The presses and reads of the run so far, up to the last [`take_counts`].
+static COUNTS: Mutex<press::Counts> = Mutex::new(press::Counts::ZERO);
+
+/// The presses and reads since this was last called, which also go to the run's.
+fn take_counts() -> press::Counts {
+    let mut counts = std::mem::take(&mut lock(&LIVE).pad.counts);
+    counts.add(lock(&LIVE_MOUSE).look.take_counts());
+    lock(&COUNTS).add(counts);
+    counts
+}
+
+fn log_minute() {
+    let counts = take_counts();
+    if counts != press::Counts::ZERO {
+        counts.log("in the last minute");
+    }
+}
+
+/// Logs the presses and reads of the whole run, at its end.
+pub fn log_totals() {
+    take_counts();
+    lock(&COUNTS).log("in the whole run");
 }
 
 /// The mouse in the host window (macOS), kept by its event loop.
