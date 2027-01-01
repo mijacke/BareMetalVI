@@ -11,7 +11,7 @@
 //! - While Tab holds the wheel open the mouse points the stick, and it stays where you leave it.
 //! - Held, the drag keys give a stick to the mouse (puzzles).
 //! - On the map the mouse pans, the wheel zooms, left click is A, right click A at the cursor, middle click X. Once
-//!   a key has gone down that closes it, the wheel rests for a moment.
+//!   a key has gone down that closes it, the wheel rests until the map is gone.
 //!
 //! - The mouse turns the camera itself ([`super::camera`], option `mouse_camera`) where the host knows the build.
 //!
@@ -131,9 +131,10 @@ const PAN_RANGE: f32 = 12.0;
 const MAP_CLICK_MOST: u64 = 300_000;
 const MAP_CLICK_SLOP: f32 = 6.0;
 const MAP_CLICK_HOLD: u64 = 120_000;
-/// How long the scroll wheel rests after a key that closes the map, in microseconds. The host takes the map for open
-/// for up to half a second longer than it is, and a notch is a trigger there: on foot it would be a shot.
-const MAP_CLOSING: u64 = 600_000;
+/// How long the scroll wheel rests at most after a key that closes the map, in microseconds. The host takes the map
+/// for open for up to half a second longer than it is, more in long frames, and a notch is a trigger there: on foot
+/// it would be a shot. The rest ends once the map is gone.
+const MAP_CLOSING: u64 = 900_000;
 /// A drag's least stick (past the dead zone) and the share of PAN_RANGE each poll pays out.
 const MAP_PAN_LEAST: f32 = 0.25;
 const MAP_PAN_PAY: f32 = 0.35;
@@ -364,6 +365,9 @@ impl Play {
                         && map.keys(action).contains(&vk)
                 })
         };
+        if !title.map {
+            self.wheel_rests = 0;
+        }
         let resting = now < self.wheel_rests;
         if title.map
             && down
@@ -1134,11 +1138,26 @@ mod tests {
             let down = notches(&mut play, 2 * AT, 2, &[key], MAP);
             let after = notches(&mut play, 2 * AT + 125_000, 8, &[], MAP);
             assert_eq!([down, after].concat(), [(0.0, 0); 10], "{key:#x}");
-            // Then the keys are those on foot: no notch left over changes the weapon at once, and later ones do.
+            // Then the keys are those on foot, and a notch changes the weapon.
             let foot = notches(&mut play, 2 * AT + 625_000, 1, &[], FOOT);
-            assert_eq!(foot, [(0.0, 0)], "{key:#x}");
-            assert_eq!(notches(&mut play, 3 * AT, 1, &[], FOOT), [(0.0, LEFT)]);
+            assert_eq!(foot, [(0.0, LEFT)], "{key:#x}");
         }
+        // Three frames a second: the title closes the map at its next read, and the host sees that half a second later.
+        let mut play = pc();
+        assert_eq!(notches(&mut play, AT, 1, b"M", MAP), [(0.0, 0)]);
+        for late in [330_000, 660_000, 820_000] {
+            assert_eq!(notches(&mut play, AT + late, 1, &[], MAP), [(0.0, 0)]);
+        }
+    }
+
+    #[test]
+    fn a_turn_of_the_wheel_right_after_the_map_is_gone_acts_at_once() {
+        let mut play = pc();
+        assert_eq!(notches(&mut play, 1_000_000, 1, b"M", MAP), [(0.0, 0)]);
+        // On foot the weapon changes, also with the key still down, and no shot comes of it.
+        assert_eq!(notches(&mut play, 1_062_500, 1, b"M", FOOT), [(0.0, LEFT)]);
+        // Nothing of the rest is left for a map opened soon after.
+        assert_eq!(notches(&mut play, 1_200_000, 1, &[], MAP), [(1.0, 0)]);
     }
 
     #[test]
@@ -1150,7 +1169,7 @@ mod tests {
         // Other keys leave the wheel alone; Backspace may only have gone back a step.
         assert_eq!(notches(&mut play, 300_000, 1, &[0x0D], MAP), [(1.0, 0)]);
         assert_eq!(notches(&mut play, 1_000_000, 1, &[0x08], MAP), [(0.0, 0)]);
-        assert_eq!(notches(&mut play, 1_700_000, 1, &[], MAP), [(1.0, 0)]);
+        assert_eq!(notches(&mut play, 2_000_000, 1, &[], MAP), [(1.0, 0)]);
     }
 
     #[test]
