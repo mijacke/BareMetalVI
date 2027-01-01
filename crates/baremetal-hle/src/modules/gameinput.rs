@@ -479,6 +479,8 @@ struct State {
     stand_in_base: Option<PadState>,
     /// The controls file's bindings, when there is one; else the fixed table.
     bound: Option<Bound>,
+    /// The keys held at the last poll, as virtual keys, for the bindings.
+    down: Vec<u8>,
     /// Whether the keyboard drives a stand-in pad while no real one is connected
     /// (`BAREMETAL_MOUSE=only` drops it).
     stand_in: bool,
@@ -528,6 +530,7 @@ impl Hub {
                 mouse_sensitivity: None,
                 stand_in_base: None,
                 bound: None,
+                down: Vec::new(),
                 stand_in: true,
             }),
             returned: Condvar::new(),
@@ -651,7 +654,10 @@ impl State {
             Some(bound) => {
                 let live = self.slow.dead_zone_pad(*lock(&LIVE_PAD));
                 let buttons = if self.mouse_sensitivity.is_some() { lock(&LIVE_MOUSE).raw.buttons } else { 0 };
-                bound.poll(&keys, live, buttons, now)
+                let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+                let pressed = just_pressed(&self.down, &down);
+                self.down = down;
+                bound.poll(&self.down, &pressed, live, buttons, now)
             }
             None => stand_in_pad(&keys, &self.slow),
         });
@@ -686,7 +692,8 @@ impl State {
             let speed = self.bound.as_ref().map_or(1.0, Bound::mouse_speed);
             let (sample, motion) = mouse.look.sample(held, sensitivity * speed);
             let pad = match &mut self.bound {
-                Some(bound) => bound.pad(sample, held, motion, now()),
+                // The poll that saw a key go down has told the bindings already.
+                Some(bound) => bound.pad(&self.down, &[], sample, held, motion, now()),
                 None => merge_pad(base, sample),
             };
             if sample.right_x != 0.0 || sample.right_y != 0.0 {
@@ -741,6 +748,11 @@ impl State {
             );
         }
     }
+}
+
+/// The keys of `down` that were not held `before`.
+fn just_pressed(before: &[u8], down: &[u8]) -> Vec<u8> {
+    down.iter().copied().filter(|vk| !before.contains(vk)).collect()
 }
 
 /// The virtual key of a scripted key name: a letter, a digit, or `Enter`,

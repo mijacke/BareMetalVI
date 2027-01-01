@@ -4,17 +4,14 @@
 //! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 (see NOTICE.md).
 
 use super::{
-    KeyState, LEFT, LEFT_SHOULDER, MOUSE_BUTTON4, MOUSE_BUTTON5, MOUSE_LEFT, MOUSE_MIDDLE,
-    MOUSE_RIGHT, PadState, RIGHT, RIGHT_SHOULDER, TITLE_STATE, TitleState, bind, camera, merge_pad,
-    play,
+    LEFT, LEFT_SHOULDER, MOUSE_BUTTON4, MOUSE_BUTTON5, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT,
+    PadState, RIGHT, RIGHT_SHOULDER, TITLE_STATE, TitleState, bind, camera, merge_pad, play,
 };
 
 /// The stand-in pad through the controls file: its bindings, and what the last poll saw.
 pub(super) struct Bound {
     play: play::Play,
     watcher: bind::Watcher,
-    /// The keys held at the last poll, as virtual keys.
-    down: Vec<u8>,
     /// The host's controller at the last poll, past its dead zone and the file's `pad_*` lines.
     live: PadState,
 }
@@ -25,15 +22,16 @@ impl Bound {
         Some(Bound {
             play: play::Play::with(bind::load()),
             watcher: bind::Watcher::default(),
-            down: Vec::new(),
             live: PadState::default(),
         })
     }
 
-    /// The pad at a poll: the controller with the keys and the mouse buttons `buttons` (GameInput's bits) held.
+    /// The pad at a poll: the controller with the keys `down` (virtual keys; `pressed` those that just went down)
+    /// and the mouse buttons `buttons` (GameInput's bits) held.
     pub(super) fn poll(
         &mut self,
-        keys: &[KeyState],
+        down: &[u8],
+        pressed: &[u8],
         live: PadState,
         buttons: u32,
         now: u64,
@@ -41,24 +39,25 @@ impl Bound {
         if let Some(bindings) = self.watcher.poll() {
             self.play.bindings = bindings;
         }
-        self.down = keys.iter().map(|k| k.virtual_key).collect();
         self.live = PadState {
             buttons: self.play.bindings.remap(live.buttons),
             ..live
         };
-        self.pad(PadState::default(), buttons, (0.0, 0.0), now)
+        self.pad(down, pressed, PadState::default(), buttons, (0.0, 0.0), now)
     }
 
     /// The pad at a title read: as [`Self::poll`], with the mouse's `sample` (its stick, its clicks and its wheel)
     /// and its travel `motion` since the last read.
     pub(super) fn pad(
         &mut self,
+        down: &[u8],
+        pressed: &[u8],
         sample: PadState,
         buttons: u32,
         motion: (f32, f32),
         now: u64,
     ) -> PadState {
-        let mut down = self.down.clone();
+        let mut down = down.to_vec();
         let clicks = (if sample.left_trigger > 0.0 {
             MOUSE_LEFT
         } else {
@@ -110,7 +109,9 @@ impl Bound {
         let title = TITLE_STATE
             .get()
             .map_or_else(TitleState::default, |read| read());
-        let (pad, look) = self.play.apply(mouse, &down, title, motion, now);
+        let (pad, look) = self
+            .play
+            .apply_pressed(mouse, &down, pressed, title, motion, now);
         camera::set_look(camera, look.paused, look.speed, invert_y);
         merge_pad(self.live, pad)
     }

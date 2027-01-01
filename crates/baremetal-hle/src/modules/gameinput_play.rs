@@ -152,7 +152,8 @@ pub(super) struct Look {
 #[derive(Default)]
 pub(super) struct Play {
     pub(super) bindings: Bindings,
-    /// The keys held at the last poll.
+    /// The keys held at the last [`Self::apply`].
+    #[cfg(test)]
     last: Vec<u8>,
     /// The number key's run: its slot and when it began.
     run: Option<(usize, u64)>,
@@ -208,12 +209,33 @@ impl Play {
         }
     }
 
-    /// The pad from the keys and mouse buttons `down`, the mouse's travel `motion` since the last poll, and `pad`
-    /// as the mouse left it (the look's right stick; the scroll wheel as d-pad left / right).
+    /// As [`Self::apply_pressed`], with the keys just pressed taken from what was held at the last call.
+    #[cfg(test)]
     pub(super) fn apply(
+        &mut self,
+        pad: PadState,
+        down: &[u8],
+        title: Title,
+        motion: (f32, f32),
+        now: u64,
+    ) -> (PadState, Look) {
+        let pressed: Vec<u8> = down
+            .iter()
+            .copied()
+            .filter(|vk| !self.last.contains(vk))
+            .collect();
+        self.last = down.to_vec();
+        self.apply_pressed(pad, down, &pressed, title, motion, now)
+    }
+
+    /// The pad from the keys and mouse buttons `down`, the mouse's travel `motion` since the last poll, and `pad`
+    /// as the mouse left it (the look's right stick; the scroll wheel as d-pad left / right). `pressed` are those
+    /// of `down` that just went down: a key that does something once does it each time it is named there.
+    pub(super) fn apply_pressed(
         &mut self,
         mut pad: PadState,
         down: &[u8],
+        pressed: &[u8],
         title: Title,
         motion: (f32, f32),
         now: u64,
@@ -223,7 +245,7 @@ impl Play {
         } else {
             Title::default()
         };
-        let pressed = |vk: u8| down.contains(&vk) && !self.last.contains(&vk);
+        let pressed = |vk: u8| pressed.contains(&vk);
         if pressed(F5) {
             self.on_foot_keys = !self.on_foot_keys;
         }
@@ -239,7 +261,6 @@ impl Play {
             .filter(|&&vk| pressed(vk))
             .filter_map(|&vk| slot_of(vk))
             .collect();
-        self.last = down.to_vec();
 
         // Escape is back (B) in the menus and on the map, and the Menu button (pause) in play. What it means is
         // taken when it goes down, so the press that opens the pause menu does not go on to close it.
@@ -917,6 +938,22 @@ mod tests {
             assert!(paused && !lb && x > 0.99);
             assert_eq!(at(DONE_AT, &[]), (false, false, 0.0, 0.0));
         }
+    }
+
+    #[test]
+    fn what_a_key_does_once_it_does_only_when_told_that_it_was_just_pressed() {
+        let mut play = pc();
+        let mut at = |down: &[u8], pressed: &[u8], title: Title| {
+            play.apply_pressed(PadState::default(), down, pressed, title, (0.0, 0.0), 0)
+                .0
+        };
+        // Held but not told as pressed: 3 opens no weapon wheel, F5 leaves W the gas.
+        assert_eq!(at(b"3", &[], FOOT).buttons, 0);
+        assert_eq!(at(&[F5, b'W'], &[], WHEEL).right_trigger, 1.0);
+        // Told once: F5 brings the on-foot keys once, and they stay while it is held.
+        assert_eq!(at(&[F5, b'W'], &[F5], WHEEL).right_trigger, 0.0);
+        assert_eq!(at(&[F5, b'W'], &[], WHEEL).right_trigger, 0.0);
+        assert_eq!(at(b"3", b"3", FOOT).buttons, LEFT_SHOULDER);
     }
 
     #[test]
