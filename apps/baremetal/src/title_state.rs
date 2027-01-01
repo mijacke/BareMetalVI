@@ -14,14 +14,18 @@ const MAP_LIVE_US: u64 = 500_000;
 /// A map that opens again this soon was closed by [`MAP_LIVE_US`], not by the player.
 const MAP_FLIP_US: u64 = 1_000_000;
 
-/// How long a seat outlives the title's word that the player is not at the controls, in µs. The misses seen in
-/// WinMac last 130 to 200 ms; on the on-foot keys the mouse buttons are the triggers, which a vehicle takes as gas
-/// and brake.
+// How long a seat outlives the reads that miss it, in µs. Too short, and W stops being the throttle in a gap; too
+// long, and after getting out W is still the right trigger, which shoots. The shot is the worse fault, so the seat is
+// held only as long as something speaks for it (#1245).
+
+/// When nothing says that the player is in a vehicle: the title says that he is not at the controls, or the read fails
+/// before it names one. The misses seen in WinMac last 130 to 200 ms.
 const SEAT_HOLD_US: u64 = 400_000;
-/// How long a seat outlives reads that could not be made and so say nothing of the player. No measurement stands
-/// behind it (#1245): too short, and W stops being the throttle in a long gap; too long, and after getting out W is
-/// still the right trigger, which shoots.
+/// When the title still names the vehicle he is in, and only who drives it could not be read. No measurement stands
+/// behind it.
 const SEAT_UNREAD_US: u64 = 2_000_000;
+/// This long after the key that gets out was down at the controls, the first miss ends the seat.
+const GETTING_OUT_US: u64 = 5_000_000;
 /// A seat read again this long after the first miss counts as the same seat, in the log's numbers only.
 const SEAT_BACK_US: u64 = 10_000_000;
 
@@ -113,10 +117,18 @@ const STEPS: [&str; Step::OtherDriver as usize + 1] = [
 /// Why a poll's reads do not show the player at the controls of a vehicle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
-    /// The title says that the player is not: the step is where it says so.
+    /// The title says that the player is not, and this is how.
     OnFoot(Step),
-    /// The step could not be read, or holds what it cannot hold. That says nothing of the player.
+    /// The step could not be read, or holds what it cannot hold.
     Unread(Step),
+}
+
+impl Miss {
+    /// Whether the title has named the vehicle that the player is in, before the read failed.
+    fn in_a_vehicle(self) -> bool {
+        use Step::{Driver, Peds, Seats, Vehicle};
+        matches!(self, Miss::Unread(Vehicle | Seats | Driver | Peds))
+    }
 }
 
 impl fmt::Display for Miss {
@@ -133,14 +145,48 @@ impl fmt::Display for Miss {
 /// or of one whose kind could not be read.
 pub(crate) type Seat = Result<Option<bool>, Miss>;
 
+/// The key that gets out of a vehicle, which is also the one that gets in.
+#[derive(Default)]
+struct OutKey {
+    down: bool,
+    /// The press that goes on, or the last one, began at the controls.
+    out: bool,
+    /// When such a press was last seen down.
+    asked: Option<u64>,
+}
+
+impl OutKey {
+    /// The key is `down` or not at `now`; `seated` is whether there is a seat to get out of, `None` in a menu.
+    fn look(&mut self, down: bool, seated: Option<bool>, now: u64) {
+        if down && !self.down {
+            self.out = seated == Some(true);
+            if seated == Some(false) {
+                // He gets in again.
+                self.asked = None;
+            }
+        }
+        self.down = down;
+        // In a menu the time stands still for him who is getting out.
+        if down && self.out || seated.is_none() && self.getting_out(now) {
+            self.asked = Some(now);
+        }
+    }
+
+    fn getting_out(&self, now: u64) -> bool {
+        self.asked
+            .is_some_and(|at| now.saturating_sub(at) < GETTING_OUT_US)
+    }
+}
+
 /// The player's seat (`Some(true)` an aircraft's), kept through reads that miss it for a moment.
 #[derive(Default)]
 struct SeatHold {
     seat: Option<bool>,
     /// When the reads in play began to miss the seat.
     missed: Option<u64>,
-    /// When the title first said since then that the player is on foot.
-    on_foot: Option<u64>,
+    /// When, since then, the first read came that does not say that the player is in a vehicle.
+    no_vehicle: Option<u64>,
+    out_key: OutKey,
 }
 
 impl SeatHold {
@@ -148,26 +194,27 @@ impl SeatHold {
     /// acted on there, but the last one is kept, so play goes on with it if the first reads after it miss.
     fn update(&mut self, read: Option<Seat>, now: u64) -> Option<bool> {
         let Some(read) = read else {
-            (self.missed, self.on_foot) = (None, None);
+            (self.missed, self.no_vehicle) = (None, None);
             return None;
         };
         match read {
             // Of an unknown kind: the seat it was, or else a car's.
             Ok(aircraft) => {
-                *self = Self {
-                    seat: Some(aircraft.or(self.seat).unwrap_or(false)),
-                    ..Self::default()
-                }
+                self.seat = Some(aircraft.or(self.seat).unwrap_or(false));
+                (self.missed, self.no_vehicle) = (None, None);
             }
             Err(miss) => {
                 self.missed.get_or_insert(now);
-                if let Miss::OnFoot(_) = miss {
-                    self.on_foot.get_or_insert(now);
+                if !miss.in_a_vehicle() {
+                    self.no_vehicle.get_or_insert(now);
                 }
                 let over = |since: Option<u64>, most| {
                     since.is_some_and(|since| now.saturating_sub(since) >= most)
                 };
-                if over(self.on_foot, SEAT_HOLD_US) || over(self.missed, SEAT_UNREAD_US) {
+                if self.out_key.getting_out(now)
+                    || over(self.no_vehicle, SEAT_HOLD_US)
+                    || over(self.missed, SEAT_UNREAD_US)
+                {
                     self.seat = None;
                 }
             }
@@ -247,6 +294,8 @@ pub(crate) struct Watch {
     hold: SeatHold,
     /// The loss that goes on: when it began, and with what.
     gap: Option<(u64, Miss)>,
+    /// Whose seat it is: the local player's place in the title.
+    player: u64,
     unarmed: bool,
     map: bool,
     map_closed: Option<u64>,
@@ -261,6 +310,22 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+    /// The local player is the one at `at`. Another one than before (the other character, or the one of a save just
+    /// loaded) has not been in the seat that is held.
+    pub(crate) fn plays(&mut self, at: u64) {
+        if at != self.player {
+            self.player = at;
+            self.hold.seat = None;
+            self.gap = None;
+        }
+    }
+
+    /// The key that gets in and out of a vehicle is `down` or not at `now`, `in_play` or in a menu or on the map.
+    pub(crate) fn out_key(&mut self, down: bool, in_play: bool, now: u64) {
+        let seated = in_play.then_some(self.hold.seat.is_some());
+        self.hold.out_key.look(down, seated, now);
+    }
+
     /// The state for the bindings at `now`; `seat` is this poll's read of it, `None` in a menu and on the map.
     pub(crate) fn state(
         &mut self,
@@ -436,20 +501,105 @@ mod tests {
         assert_eq!(hold.update(IN_PLANE, 40), PLANE);
     }
 
+    /// The limits as numbers, so that a change of one shows here.
     #[test]
-    fn what_cannot_be_read_keeps_the_seat_longer_but_not_for_ever() {
+    fn what_cannot_be_read_keeps_the_seat_longer_only_if_a_vehicle_is_named() {
+        use Step::*;
+        for (steps, most) in [
+            ([Player, Comps, InVehicle, InVehicleAlt], 400_000),
+            ([Vehicle, Seats, Driver, Peds], 2_000_000),
+        ] {
+            for step in steps {
+                let unread = Some(Err(Miss::Unread(step)));
+                let mut hold = SeatHold::default();
+                assert_eq!(hold.update(unread, 0), None, "no seat comes from it");
+                hold.update(IN_CAR, 1_000);
+                assert_eq!(hold.update(unread, 10_000), CAR, "{step:?}");
+                assert_eq!(hold.update(unread, 10_000 + most - 1), CAR, "{step:?}");
+                assert_eq!(hold.update(unread, 10_000 + most), None, "{step:?}");
+                assert_eq!(hold.update(unread, 20_000 + most), None, "{step:?}");
+            }
+        }
         let mut hold = SeatHold::default();
-        assert_eq!(
-            hold.update(UNREAD, 0),
-            None,
-            "no seat comes from a failed read"
-        );
-        hold.update(IN_CAR, 1_000);
-        assert_eq!(hold.update(UNREAD, 10_000), CAR);
-        assert_eq!(hold.update(UNREAD, 10_000 + SEAT_HOLD_US), CAR);
-        assert_eq!(hold.update(UNREAD, 10_000 + SEAT_UNREAD_US - 1), CAR);
-        assert_eq!(hold.update(UNREAD, 10_000 + SEAT_UNREAD_US), None);
-        assert_eq!(hold.update(UNREAD, 20_000 + SEAT_UNREAD_US), None);
+        hold.update(IN_CAR, 0);
+        assert_eq!(hold.update(ON_FOOT, 10), CAR);
+        assert_eq!(hold.update(ON_FOOT, 400_009), CAR);
+        assert_eq!(hold.update(ON_FOOT, 400_010), None);
+    }
+
+    /// At the wheel until `1_000_000`, with the key that gets out down from then on for 100 ms.
+    fn asks_out() -> Watch {
+        let mut watch = Watch::default();
+        for (now, down) in [(0, false), (1_000_000, true), (1_100_000, true)] {
+            watch.out_key(down, true, now);
+            assert_eq!(watch.seat(IN_CAR, now), CAR);
+        }
+        watch.out_key(false, true, 1_108_000);
+        watch
+    }
+
+    #[test]
+    fn getting_out_with_the_key_ends_the_seat_at_the_first_miss() {
+        // Whatever the miss is; and as long as the title says that he is at the wheel, he is.
+        for miss in [ON_FOOT, UNREAD, Some(Err(Miss::Unread(Step::Player)))] {
+            let mut watch = asks_out();
+            assert_eq!(watch.seat(IN_CAR, 2_000_000), CAR);
+            assert_eq!(watch.seat(miss, 2_008_000), None, "{miss:?}");
+            // The title takes it back for a moment: the next miss is the last one again.
+            assert_eq!(watch.seat(IN_CAR, 2_016_000), CAR);
+            assert_eq!(watch.seat(miss, 2_024_000), None, "{miss:?}");
+        }
+        // Five seconds after the key came up he has stayed.
+        assert_eq!(asks_out().seat(ON_FOOT, 6_099_999), None);
+        assert_eq!(asks_out().seat(ON_FOOT, 6_100_000), CAR);
+    }
+
+    #[test]
+    fn a_press_that_gets_in_is_none_that_gets_out() {
+        // Pressed on foot, and still down when the seat is his.
+        let mut watch = Watch::default();
+        watch.out_key(true, true, 0);
+        watch.seat(ON_FOOT, 0);
+        watch.out_key(true, true, 1_000_000);
+        watch.seat(IN_CAR, 1_000_000);
+        watch.out_key(true, true, 1_008_000);
+        assert_eq!(watch.seat(ON_FOOT, 1_008_000), CAR);
+        // Out, and in again at once.
+        let mut watch = asks_out();
+        assert_eq!(watch.seat(ON_FOOT, 1_200_000), None);
+        watch.out_key(true, true, 2_000_000);
+        watch.out_key(false, true, 2_100_000);
+        watch.seat(IN_CAR, 3_000_000);
+        assert_eq!(watch.seat(ON_FOOT, 3_008_000), CAR);
+        // In a menu the key is no wish to get out.
+        let mut watch = Watch::default();
+        watch.seat(IN_CAR, 0);
+        watch.out_key(true, false, 1_000_000);
+        watch.seat(None, 1_000_000);
+        watch.out_key(true, true, 2_000_000);
+        assert_eq!(watch.seat(ON_FOOT, 2_000_000), CAR);
+    }
+
+    #[test]
+    fn a_pause_while_getting_out_does_not_bring_the_seat_back() {
+        let mut watch = asks_out();
+        for now in (2_000_000..60_000_000).step_by(1_000_000) {
+            watch.out_key(false, false, now);
+            assert_eq!(watch.seat(None, now), None);
+        }
+        watch.out_key(false, true, 60_000_000);
+        assert_eq!(watch.seat(ON_FOOT, 60_000_000), None);
+    }
+
+    #[test]
+    fn another_player_has_no_seat_of_the_last_one() {
+        let mut watch = Watch::default();
+        watch.plays(0x1000);
+        watch.seat(IN_CAR, 0);
+        watch.plays(0x1000);
+        assert_eq!(watch.seat(ON_FOOT, 8_000), CAR);
+        watch.plays(0x2000);
+        assert_eq!(watch.seat(ON_FOOT, 16_000), None);
     }
 
     #[test]

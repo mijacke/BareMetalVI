@@ -8,7 +8,8 @@
 //! nothing found there is trusted. All of it is read by [`safe_read`], where the kernel checks that the memory is
 //! there: a pointer that leads nowhere is a failed read and not the end of the run. Each value is read once and then
 //! checked and used as it was read. What a thing is (a person, a vehicle) is checked at the thing itself. And a read
-//! that fails is told apart from the title's word that the player is on foot, as the seat is held longer over it.
+//! that fails is told apart from the title's word that the player is on foot, with what it says or fails at, as not
+//! every miss holds the seat as long.
 //! What each place means is a reading of the title's data, not a documented fact (#1245).
 //! The map counts as open while the title runs its map update, which it calls by pointer: a host function stands
 //! in for it, notes the time and goes on with the title's.
@@ -80,6 +81,10 @@ const SEATS: u8 = 16;
 const PED_COMP_WEAPON: u64 = 0x4b;
 const WEAPON_IN_HAND: u64 = 0x1714;
 const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
+
+/// F gets in and out of a vehicle. If the controls file gives that to another key, this one is no wish to get out and
+/// the other is not known here (#1245).
+const OUT_KEY: u8 = b'F';
 
 /// What an entity has to be: its type, and its handle's kind.
 struct Kind(u8, u32);
@@ -183,7 +188,8 @@ fn look() -> TitleState {
     let mut watch = watch();
     let seen = watch.get_or_insert_default();
     let read = |at: u64, out: &mut [u8]| safe_read(at as *const u8, out);
-    let state = look_at(seen, base as u64, &read, last_map, now);
+    let out_key = gameinput::is_live_key_down(OUT_KEY);
+    let state = look_at(seen, base as u64, &read, last_map, out_key, now);
     let due = seen.looked(now, now_us());
     drop(watch);
     if due {
@@ -203,8 +209,16 @@ pub(crate) fn log_totals() {
 /// How the memory of the title is read: false where it cannot be.
 type ReadAt<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
 
-/// The title at `now` as `read` shows it, its image at `base` and its map last updated at `last_map`.
-fn look_at(watch: &mut Watch, base: u64, read: ReadAt<'_>, last_map: u64, now: u64) -> TitleState {
+/// The title at `now` as `read` shows it, its image at `base` and its map last updated at `last_map`, with the key that
+/// gets out of a vehicle down or not.
+fn look_at(
+    watch: &mut Watch,
+    base: u64,
+    read: ReadAt<'_>,
+    last_map: u64,
+    out_key: bool,
+    now: u64,
+) -> TitleState {
     let map = map_open(last_map, now);
     let mut title = Title {
         base,
@@ -213,13 +227,17 @@ fn look_at(watch: &mut Watch, base: u64, read: ReadAt<'_>, last_map: u64, now: u
     };
     let player = title.player();
     let playing = player.is_some();
-    let (seat, unarmed) = match player {
-        Some(player) if !map => match player.and_then(|at| title.ped(at)) {
-            Ok(ped) => (Some(title.seat(&ped)), title.unarmed(&ped)),
-            Err(miss) => (Some(Err(miss)), false),
-        },
-        _ => (None, false),
-    };
+    let (mut seat, mut unarmed) = (None, false);
+    if let Some(player) = player.filter(|_| !map) {
+        match player.and_then(|at| title.ped(at)) {
+            Ok(ped) => {
+                (seat, unarmed) = (Some(title.seat(&ped)), title.unarmed(&ped));
+                watch.plays(ped.entity.at);
+            }
+            Err(miss) => seat = Some(Err(miss)),
+        }
+    }
+    watch.out_key(out_key, seat.is_some(), now);
     watch.state(map, playing, seat, unarmed, now)
 }
 
@@ -652,7 +670,14 @@ mod tests {
     }
 
     fn see(watch: &mut Watch, made: &Made, now: u64) -> TitleState {
-        look_at(watch, made.base, &|at, out| made.read(at, out), 0, now)
+        look_at(
+            watch,
+            made.base,
+            &|at, out| made.read(at, out),
+            0,
+            false,
+            now,
+        )
     }
 
     /// What the reads say of the seat, before anything is held.
@@ -781,9 +806,19 @@ mod tests {
             let (mut watch, state) = then(&gone);
             assert_eq!(state, AT_THE_WHEEL, "{step:?} {page:#x}");
             assert_eq!(watch.reads.refused.of(step), 1, "{step:?} {page:#x}");
-            assert!(see(&mut watch, &gone, START + 1_000_000).driving);
-            // A car whose kind cannot be read stays one; of the rest nothing says that the player is in it still.
-            let later = see(&mut watch, &gone, START + 3_000_000);
+            assert_eq!(
+                seat_of(&gone).err().unwrap_or(Miss::Unread(Step::Model)),
+                Miss::Unread(step)
+            );
+            // Before the title has named a vehicle nothing says that the player is in one still. A car whose kind
+            // cannot be read stays one.
+            let most = match step {
+                Step::Player | Step::InVehicle => 400_000,
+                _ => 2_000_000,
+            };
+            let missed = START + 8_000;
+            assert!(see(&mut watch, &gone, missed + most - 1).driving);
+            let later = see(&mut watch, &gone, missed + most);
             assert_eq!(later.driving, step == Step::Model, "{step:?} {page:#x}");
         }
         // The other component: the first one says "not in a vehicle", but that is half an answer.
@@ -908,7 +943,7 @@ mod tests {
                 made.read(at, out)
             };
             let mut watch = Watch::default();
-            look_at(&mut watch, IMAGE, &read, 0, START);
+            look_at(&mut watch, IMAGE, &read, 0, false, START);
             let mut places = places.into_inner();
             assert_eq!(places.len() as u64, watch.reads.made);
             assert!(places.len() <= 30, "{}", places.len());
@@ -934,7 +969,7 @@ mod tests {
             };
             let mut watch = Watch::default();
             see(&mut watch, &made, START);
-            let state = look_at(&mut watch, IMAGE, &vanishes, 0, START + 8_000);
+            let state = look_at(&mut watch, IMAGE, &vanishes, 0, false, START + 8_000);
             assert_eq!(state, AT_THE_WHEEL, "gone from read {from} on");
         }
         // Words of all kinds in the place of the real ones, by a fixed rule: no sum overflows and no index is out of
@@ -971,7 +1006,7 @@ mod tests {
                 }
                 true
             };
-            let state = look_at(&mut Watch::default(), IMAGE, &read, 0, START);
+            let state = look_at(&mut Watch::default(), IMAGE, &read, 0, false, START);
             driving += u32::from(state.driving);
         }
         assert!(driving > 0, "some looks still find the seat");
@@ -987,6 +1022,14 @@ mod tests {
     }
 
     #[test]
+    fn another_person_to_play_is_not_in_the_last_ones_seat() {
+        // The first one drives, the other one stands beside the car.
+        let other = car().with(|m| m.point(LOCAL_PLAYER, OTHER));
+        assert_eq!(seat_of(&other), Err(Miss::OnFoot(Step::NoComponent)));
+        assert_eq!(then(&other).1, ON_FOOT);
+    }
+
+    #[test]
     fn the_seat_outlives_a_pause_and_the_map_and_the_misses_after_them() {
         let paused = car().with(|m| m.put(USER_PAUSE, &[1]));
         let (mut watch, state) = then(&paused);
@@ -998,10 +1041,38 @@ mod tests {
         // On the map the player is not looked for.
         let (made, now) = (car(), START + 61_000_000);
         let read = |at: u64, out: &mut [u8]| made.read(at, out);
-        let state = look_at(&mut watch, IMAGE, &read, now - 330_000, now);
+        let state = look_at(&mut watch, IMAGE, &read, now - 330_000, false, now);
         assert_eq!((state.map, state.driving), (true, false));
         let on_foot = car().with(|m| m.driver(TO_OTHER));
         assert_eq!(see(&mut watch, &on_foot, now + 200_000), AT_THE_WHEEL);
+    }
+
+    /// Runs the test `name` in a process of its own, with `value` in [`CHILD`].
+    fn child(name: &str, value: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("title_controls::tests::{name}"))
+            .env(CHILD, value)
+            .env("NO_COLOR", "1")
+            .env_remove("RUST_LOG")
+            .env_remove(baremetal_core::switches::LOG.name)
+            .output()
+            .unwrap()
+    }
+    const CHILD: &str = "TEST_TITLE_CONTROLS_CHILD";
+
+    /// The made-up title in real memory, as this process's title: its base.
+    fn in_real_memory() -> *mut u8 {
+        // SAFETY: fresh memory of this process, which ends with the test; the writes are inside it.
+        unsafe {
+            let base = alloc(None, END as usize, Protect::READ_WRITE).unwrap();
+            for (at, bytes) in Made::at_the_wheel(base as u64).pages {
+                base.add(at as usize)
+                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            }
+            BASE.store(base as usize, Ordering::Release);
+            base
+        }
     }
 
     /// The made-up title in real memory, a thing at a time made unreadable: the process goes on, and the log's line
@@ -1009,18 +1080,9 @@ mod tests {
     /// is not checked ends it.
     #[test]
     fn an_unreadable_pointer_does_not_end_the_run() {
-        const THING: &str = "TEST_TITLE_CONTROLS_THING";
-        let Ok(thing) = std::env::var(THING) else {
+        let Ok(thing) = std::env::var(CHILD) else {
             for (i, (step, page)) in THINGS.iter().enumerate() {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "--nocapture"])
-                    .arg("title_controls::tests::an_unreadable_pointer_does_not_end_the_run")
-                    .env(THING, i.to_string())
-                    .env("NO_COLOR", "1")
-                    .env_remove("RUST_LOG")
-                    .env_remove(baremetal_core::switches::LOG.name)
-                    .output()
-                    .unwrap();
+                let out = child("an_unreadable_pointer_does_not_end_the_run", &i.to_string());
                 let said = String::from_utf8_lossy(&out.stderr);
                 assert!(
                     out.status.success(),
@@ -1035,20 +1097,40 @@ mod tests {
         };
         let page = THINGS[thing.parse::<usize>().unwrap()].1;
         baremetal_core::logging::init("info");
-        // SAFETY: fresh memory of this process, which ends with the test; the writes are inside it.
-        unsafe {
-            let base = alloc(None, END as usize, Protect::READ_WRITE).unwrap();
-            for (at, bytes) in Made::at_the_wheel(base as u64).pages {
-                base.add(at as usize)
-                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            }
-            log_totals();
-            assert_eq!(look(), TitleState::default(), "the title is not known yet");
-            BASE.store(base as usize, Ordering::Release);
-            assert!(look().driving);
-            protect(base.add(page as usize), PAGE as usize, Protect::NO_ACCESS).unwrap();
-        }
+        log_totals();
+        assert_eq!(look(), TitleState::default(), "the title is not known yet");
+        let base = in_real_memory();
+        assert!(look().driving);
+        // SAFETY: inside the test's own memory.
+        unsafe { protect(base.add(page as usize), PAGE as usize, Protect::NO_ACCESS) }.unwrap();
         assert!(look().driving);
         log_totals();
+    }
+
+    /// The key as the window hands it over. In a process of its own, as the keys are the process's, too.
+    #[test]
+    fn getting_out_with_f_ends_the_seat_at_once() {
+        if std::env::var_os(CHILD).is_none() {
+            let out = child("getting_out_with_f_ends_the_seat_at_once", "1");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+            return;
+        }
+        let base = in_real_memory();
+        let driver = |person: u32| {
+            let at = (SEAT_COMPS + COMP + SEAT_PEDS + 4) as usize;
+            // SAFETY: inside the test's own memory.
+            unsafe { base.add(at).cast::<u32>().write_unaligned(person) };
+        };
+        assert!(look().driving);
+        driver(0xffff_ffff);
+        assert!(look().driving, "without the key it may be a gap");
+        driver(TO_PLAYER);
+        gameinput::set_live_key(OUT_KEY, true);
+        assert!(look().driving);
+        gameinput::set_live_key(OUT_KEY, false);
+        assert!(look().driving);
+        driver(0xffff_ffff);
+        assert!(!look().driving);
     }
 }
