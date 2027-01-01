@@ -136,6 +136,7 @@ pub fn run<T: Send + 'static>(
             done.lock().is_ok_and(|d| d.is_some())
         })
     };
+    log_totals();
     let finished = done.lock().unwrap_or_else(|e| e.into_inner()).take();
     match finished {
         Some(result) => result.map(Some),
@@ -191,6 +192,7 @@ fn set_frame_autosave(window: &AnyObject, remember: bool) {
 }
 
 extern "C" fn shutdown_for_termination() {
+    log_totals();
     crate::shutdown_gpu();
 }
 
@@ -467,6 +469,88 @@ fn end_caps_lock_tap(now: Instant) {
     }
 }
 
+/// How long key events waited until the window loop took them: what our own loop adds to a key's way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeyWaits {
+    events: u64,
+    oldest_ms: f64,
+    /// Events that waited longer than [`KeyWaits::LATE_MS`].
+    late: u64,
+}
+
+impl KeyWaits {
+    const NONE: Self = Self { events: 0, oldest_ms: 0.0, late: 0 };
+    /// Two turns of a window loop with nothing else to do.
+    const LATE_MS: f64 = 20.0;
+
+    fn add(&mut self, waited_ms: f64) {
+        self.events += 1;
+        self.oldest_ms = self.oldest_ms.max(waited_ms);
+        self.late += u64::from(waited_ms > Self::LATE_MS);
+    }
+}
+
+/// The waits of this minute and of the whole run.
+struct KeyWaitLog {
+    minute: KeyWaits,
+    run: KeyWaits,
+    minute_ends: Option<Instant>,
+}
+
+static KEY_WAITS: Mutex<KeyWaitLog> =
+    Mutex::new(KeyWaitLog { minute: KeyWaits::NONE, run: KeyWaits::NONE, minute_ends: None });
+
+impl KeyWaitLog {
+    fn add(&mut self, waited_ms: f64) {
+        self.minute.add(waited_ms);
+        self.run.add(waited_ms);
+    }
+
+    /// The counts of the minute that just ended, if a key event came in it.
+    fn minute_over(&mut self, now: Instant) -> Option<KeyWaits> {
+        let ends = *self.minute_ends.get_or_insert(now + Duration::from_secs(60));
+        if now < ends {
+            return None;
+        }
+        self.minute_ends = Some(now + Duration::from_secs(60));
+        let minute = std::mem::replace(&mut self.minute, KeyWaits::NONE);
+        (minute.events > 0).then_some(minute)
+    }
+}
+
+/// Counts a key event that happened `at` seconds after the Mac started. A made-up event without a time has 0.
+fn count_key_wait(at: f64) {
+    if at > 0.0 {
+        let waited = NSProcessInfo::processInfo().systemUptime() - at;
+        KEY_WAITS.lock().unwrap_or_else(|e| e.into_inner()).add(waited.max(0.0) * 1000.0);
+    }
+}
+
+/// One line a minute while keys are in use.
+fn log_key_waits(now: Instant) {
+    let minute = KEY_WAITS.lock().unwrap_or_else(|e| e.into_inner()).minute_over(now);
+    if let Some(waits) = minute {
+        tracing::info!(
+            events = waits.events,
+            oldest_ms = waits.oldest_ms.round(),
+            late = waits.late,
+            "keys: how long their events waited for the window, this minute"
+        );
+    }
+}
+
+/// The counters of the whole run, once, before the process ends: after the window loop, and when AppKit quits
+/// the program from inside it (Cmd+Q). A counter of another module that wants a last line is called here.
+fn log_totals() {
+    let run = KEY_WAITS.lock().unwrap_or_else(|e| e.into_inner()).run;
+    tracing::info!(
+        events = run.events,
+        oldest_ms = run.oldest_ms.round(),
+        late = run.late,
+        "keys: how long their events waited for the window, whole run"
+    );
+}
+
 /// Whether Cmd with this key is Quit. A menu's shortcut goes by the character, unlike the title's keys.
 unsafe fn is_quit(event: *mut AnyObject) -> bool {
     // SAFETY: plain getters of a key event.
@@ -497,8 +581,10 @@ unsafe fn key_event(
     }
     // Only key events have a key code: NSEvent raises for any other kind.
     // SAFETY: a key-down, key-up or flags-changed NSEvent; these are its plain getters.
-    let (code, flags): (u16, usize) =
-        unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
+    let (code, flags, at): (u16, usize, f64) = unsafe {
+        (msg_send![event, keyCode], msg_send![event, modifierFlags], msg_send![event, timestamp])
+    };
+    count_key_wait(at);
     if kind == 12 {
         // NSEventTypeFlagsChanged: modifier key pressed or released.
         set_modifiers(code, flags);
@@ -1280,6 +1366,7 @@ unsafe fn event_loop(
                 }
                 let now = Instant::now();
                 end_caps_lock_tap(now);
+                log_key_waits(now);
                 if let Some(remember) = frame_preference.change(now, None) {
                     set_frame_autosave(window, remember);
                 }
@@ -1700,9 +1787,10 @@ mod tests {
         flags: usize,
         typed: &'a str,
         repeat: bool,
+        at: f64,
     }
 
-    const DOWN: Key = Key { kind: 10, code: 0, flags: 0, typed: "", repeat: false };
+    const DOWN: Key = Key { kind: 10, code: 0, flags: 0, typed: "", repeat: false, at: 0.0 };
     const UP: Key = Key { kind: 11, ..DOWN };
     /// A modifier key went down or up; `flags` are those after it.
     const CHANGED: Key = Key { kind: 12, ..DOWN };
@@ -1732,7 +1820,7 @@ mod tests {
                         keyEventWithType: key.kind,
                         location: NSPoint::new(0.0, 0.0),
                         modifierFlags: key.flags,
-                        timestamp: 0.0f64,
+                        timestamp: key.at,
                         windowNumber: 0isize,
                         context: std::ptr::null_mut::<AnyObject>(),
                         characters: &*typed,
@@ -1976,6 +2064,40 @@ mod tests {
                 assert!(keys.send(Key { code, typed, ..UP }));
             }
         }
+    }
+
+    #[test]
+    fn key_events_are_counted_with_the_time_they_waited() {
+        let run = || KEY_WAITS.lock().unwrap().run;
+        let keys = Keys::new(true, false);
+        let before = run();
+        let now = NSProcessInfo::processInfo().systemUptime();
+        keys.send(Key { code: 13, at: now - 90.0, ..DOWN });
+        keys.send(Key { code: 0x38, at: now - 0.001, ..CHANGED });
+        // Without a time it says nothing.
+        keys.send(Key { code: 13, ..UP });
+        let after = run();
+        assert_eq!((after.events - before.events, after.late - before.late), (2, 1));
+        assert!((90_000.0..95_000.0).contains(&after.oldest_ms), "{after:?}");
+    }
+
+    #[test]
+    fn the_key_counter_gives_one_line_a_minute_while_keys_are_used() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut log = KeyWaitLog { minute: KeyWaits::NONE, run: KeyWaits::NONE, minute_ends: None };
+        assert_eq!(log.minute_over(start), None);
+        log.add(3.04);
+        log.add(41.0);
+        assert_eq!(log.minute_over(at(59)), None);
+        assert_eq!(log.minute_over(at(60)), Some(KeyWaits { events: 2, oldest_ms: 41.0, late: 1 }));
+        assert_eq!(log.minute_over(at(61)), None);
+        // No key, no line.
+        assert_eq!(log.minute_over(at(120)), None);
+        log.add(3.04);
+        let minute = log.minute_over(at(180)).unwrap();
+        assert_eq!((minute.events, minute.oldest_ms, minute.late), (1, 3.04, 0));
+        assert_eq!(log.run, KeyWaits { events: 3, oldest_ms: 41.0, late: 1 });
     }
 
     #[test]
