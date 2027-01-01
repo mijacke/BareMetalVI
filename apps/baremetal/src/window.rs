@@ -543,7 +543,8 @@ fn log_key_waits(now: Instant) {
 }
 
 /// The counters of the whole run, once, before the process ends: after the window loop, and when AppKit quits
-/// the program from inside it (Cmd+Q). A counter of another module that wants a last line is called here.
+/// the program from inside it (Cmd+Q). A counter of another module that wants a last line is called here; its lock must
+/// be one that the title never holds for long, as the title still runs and the quit waits for it.
 fn log_totals() {
     let run = KEY_WAITS.lock().unwrap_or_else(|e| e.into_inner()).run;
     tracing::info!(
@@ -552,6 +553,10 @@ fn log_totals() {
         late = run.late,
         "keys: how long their events waited for the window, whole run"
     );
+    baremetal_hle::modules::gameinput::log_totals();
+    crate::title_controls::log_totals();
+    baremetal_hle::modules::gameinput::camera::log_totals();
+    baremetal_game::prompts::census::log_totals();
 }
 
 /// How long after the Cmd+Q that let the mouse go the next ones do not quit either, in seconds: Q is tapped in
