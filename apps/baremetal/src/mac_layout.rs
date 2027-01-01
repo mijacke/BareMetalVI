@@ -39,7 +39,7 @@ pub(crate) fn use_letters() {
 
 /// The option `layout_letters` of the controls file; `None` where there is no file or no such option.
 fn layout_letters() -> Option<f32> {
-    None
+    baremetal_hle::modules::gameinput::controls_option("layout_letters")
 }
 
 /// Whether the caps follow the layout: unless the option is 0, for a player whose setting in macOS is not the
@@ -274,5 +274,37 @@ mod tests {
     fn only_a_zero_in_the_controls_file_keeps_the_us_letters() {
         assert!(wanted(None) && wanted(Some(1.0)));
         assert!(!wanted(Some(0.0)));
+    }
+
+    /// From the line in the file to the word in the log, in a process of its own, as the switch and the log are the
+    /// process's. A test's thread is not the main one, so with the option on macOS is asked for and gives nothing.
+    #[test]
+    fn the_controls_files_option_is_read() {
+        use baremetal_core::switches::{CONTROLS_FILE, LOG};
+        const CHILD: &str = "TEST_MAC_LAYOUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            baremetal_core::logging::init("info");
+            return use_letters();
+        }
+        let file = std::env::temp_dir().join(format!("baremetal-caps-{}.txt", std::process::id()));
+        for (line, said) in [
+            ("layout_letters = 0", "(layout_letters = 0)"),
+            ("layout_letters = 1", "macOS gave no keyboard layout"),
+            ("", "macOS gave no keyboard layout"),
+        ] {
+            std::fs::write(&file, format!("layout = pc\n{line}\n")).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("mac_layout::tests::the_controls_files_option_is_read")
+                .env(CHILD, "1")
+                .env(CONTROLS_FILE.name, &file)
+                .env_remove("RUST_LOG")
+                .env_remove(LOG.name)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && log.contains(said), "{line}: {log}");
+        }
+        std::fs::remove_file(file).unwrap();
     }
 }
