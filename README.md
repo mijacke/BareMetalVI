@@ -77,7 +77,7 @@ Our own estimates, not measurements, for version 11 with `--hardware-rays`. Last
 | --- | --- | --- | --- |
 | Boot, films, menus, setup screens | `██████████` | 100% | Nothing known |
 | System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Prompts show controller buttons; keyboard taps can get lost at very low frame rates |
+| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Prompts show controller buttons |
 | Sound | `█████████░` | 90% | A few short gaps while driving. Phone calls and TVs in the world are not checked |
 | Shader translation | `██████████` | 99% | None of the 19,106 shaders in our corpus is refused. That does not prove that each one is correct |
 | Loading into the world | `████████░░` | 80% | The first start is long, because code and shaders are made once |
@@ -206,11 +206,11 @@ The first start takes long; the launcher says so before it begins. See the [laun
 
 A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
 
-Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
+Click inside the focused game window to capture the mouse. Press Escape, F6, F12 or Option+Escape, or switch apps, to release it. F6 and F12 also capture it again while the pointer is over the picture. With a controls file (`BAREMETAL_CONTROLS_FILE`), Escape only presses its key. While the mouse is captured, the first Command+Q releases it, and another one quits after a second.
 Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
 A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
 
-For testing the separate mouse device, set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
+For testing the separate mouse device, set `BAREMETAL_MOUSE=1`. In this mode, F12 only releases and captures the mouse, and the title does not get it. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
 
 ## How we work
 

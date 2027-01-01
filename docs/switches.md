@@ -96,7 +96,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_HANDLES_RWLOCK` | bool | on | unless 0 | kill switch | Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824) |
 | `BAREMETAL_INPUT_LATCH` | bool | off | value | experimental | Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off |
 | `BAREMETAL_BUTTON_HINTS` | enum | xbox | value | experimental | #1243: prompts as auto (device used), keyboard, playstation or nintendo; xbox: the title's own (expires 2027-03-01) |
-| `BAREMETAL_CONTROLS_FILE` | string | unset | value | experimental | #1245: a controls file's path: keys and mouse buttons bound as it says (layout classic or pc); unset: the fixed keys |
+| `BAREMETAL_CONTROLS_FILE` | string | unset | value | experimental | #1245: path of the controls file (layout classic or pc), made in the data folder if missing; unset: the fixed keys |
 | `BAREMETAL_KEYS` | list | unset | value | stable | Scripted input: &lt;seconds&gt;:&lt;key&gt;[:&lt;held&gt;],... holds each key that long (0.2 s) at that time after input starts |
 | `BAREMETAL_KEYS_FILE` | string | unset | value | stable | File path: each &lt;key&gt;[:&lt;held&gt;[:&lt;share&gt;]] line appended in a run holds the key that long (0.2 s), share of the way |
 | `BAREMETAL_MOUSE` | string | unset | value | experimental | #611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off |

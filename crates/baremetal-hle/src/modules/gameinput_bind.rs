@@ -351,7 +351,8 @@ impl Bindings {
              ; crouch L3, look_behind R3, weapon_wheel LB, cover RB. So on foot the key to jump is the one of\n\
              ; sprint, to hit that of jump, to run that of crouch, and to crouch that of reload.\n\
              ; layout_letters: 1 shows the letters of the Mac's keyboard layout on the screen, 0 those of a US\n\
-             ; keyboard. The digits stay as they are.\n\n\
+             ; keyboard. The digits stay as they are.\n\
+             ; I, J, K and L move the camera only with flight_mouse at 0; then the mouse does not fly.\n\n\
              layout = {0}\n\n",
             layout.name()
         );
@@ -666,6 +667,8 @@ fn a_new_file_is_plain_english_and_offers_only_what_works() {
     ));
     assert!(text.contains("\nlayout = pc\n"));
     assert!(text.contains("\n; layout_letters = 1\n"));
+    assert!(text.contains("; I, J, K and L move the camera only with flight_mouse at 0;"));
+    assert!(text.contains("\n; flight_mouse = 1\n"));
     for option in WITHOUT_EFFECT {
         assert!(!text.contains(option), "{option}");
     }
