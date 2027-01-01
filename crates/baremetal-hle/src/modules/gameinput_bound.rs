@@ -131,7 +131,9 @@ impl Bound {
             look.speed,
             bindings.option("invert_y") != 0.0,
         );
-        pad.left_x = self.steer.step(pad.left_x, modes && title.driving, now);
+        // On the map and in a menu the stick is no wheel, whatever seat the player is in.
+        let at_the_wheel = modes && title.driving && title.playing && !title.map;
+        pad.left_x = self.steer.step(pad.left_x, at_the_wheel, now);
         merge_pad(self.live, pad)
     }
 
@@ -173,15 +175,15 @@ mod tests {
     const FOOT: u8 = 0;
     const WHEEL: u8 = 1;
     const MAP: u8 = 2;
-    const MENUS: u8 = 3;
+    const MENUS: u8 = 4;
     static PLACE: AtomicU8 = AtomicU8::new(FOOT);
 
     fn title() -> TitleState {
         let place = PLACE.load(Ordering::Relaxed);
         TitleState {
-            driving: place == WHEEL,
-            map: place == MAP,
-            playing: place != MENUS,
+            driving: place & WHEEL != 0,
+            map: place & MAP != 0,
+            playing: place & MENUS == 0,
             ..TitleState::default()
         }
     }
@@ -406,7 +408,7 @@ mod tests {
 
         PLACE.store(WHEEL, Ordering::Relaxed);
         let right = steer(&mut pc, b"D", none, 14, &mut now);
-        assert!(right[0] > 0.0 && right[0] < 0.1, "no jump: {right:?}");
+        assert!(right[0] > 0.24 && right[0] < 0.3, "no jump: {right:?}");
         assert!(right.windows(2).all(|w| w[0] < w[1]), "{right:?}");
         assert!(right[12] < 1.0 && right[13] == 1.0, "110 ms: {right:?}");
         let back = steer(&mut pc, &[], none, 8, &mut now);
@@ -420,6 +422,14 @@ mod tests {
         assert!(seen < held && seen > held - 0.05, "{held} {seen}");
         steer(&mut pc, &[], none, 10, &mut now);
 
+        // On the map and in a menu A and D are not the wheel, should the seat be known there too.
+        for place in [WHEEL | MAP, WHEEL | MENUS] {
+            PLACE.store(place, Ordering::Relaxed);
+            assert_eq!(steer(&mut pc, b"D", none, 1, &mut now), [1.0], "{place}");
+            assert_eq!(steer(&mut pc, &[], none, 1, &mut now), [0.0], "{place}");
+        }
+        PLACE.store(WHEEL, Ordering::Relaxed);
+
         // A controller steers as it is turned.
         let stick = PadState {
             left_x: 0.7,
@@ -432,5 +442,77 @@ mod tests {
         // The classic layout takes nothing from the title: its keys are as they were.
         let mut classic = bound("layout = classic");
         assert_eq!(steer(&mut classic, b"D", none, 1, &mut now), [1.0]);
+    }
+
+    /// A key's press as [`super::super::press`] hands it on: it stays down until a read has shown it, and each change
+    /// stays as it was shown for 15 ms.
+    #[derive(Default)]
+    struct Press {
+        shown: bool,
+        waiting: u8,
+        at: u64,
+    }
+
+    impl Press {
+        fn change(&mut self) {
+            self.waiting += 1;
+        }
+
+        /// Whether the key is down for a poll at `now`.
+        fn look(&self, now: u64) -> bool {
+            self.shown ^ (self.waiting > 0 && now.saturating_sub(self.at) >= 15_000)
+        }
+
+        /// The same for a title read, which has then seen it.
+        fn read(&mut self, now: u64) -> bool {
+            if self.look(now) != self.shown {
+                self.shown = !self.shown;
+                self.waiting -= 1;
+                self.at = now;
+            }
+            self.shown
+        }
+    }
+
+    /// Each tap of D, wherever in a frame it begins, steers in at least one of the title's reads, and ends.
+    #[test]
+    fn a_short_tap_at_the_wheel_always_steers() {
+        if !alone("a_short_tap_at_the_wheel_always_steers") {
+            return;
+        }
+        PLACE.store(WHEEL, Ordering::Relaxed);
+        let mut pc = bound("layout = pc");
+        let none = PadState::default();
+        let mut now = 1_000_000;
+        for frame in [60_000u64, 71_000, 100_000, 170_000] {
+            for tap in [30_000, 50_000, 60_000, 80_000] {
+                for begins in (500..frame).step_by(3_000) {
+                    let mut press = Press::default();
+                    let (down, up) = (now + begins, now + begins + tap);
+                    let mut shown = Vec::new();
+                    // Reads each `frame`, polls each 8 ms, in steps of half a millisecond.
+                    for at in (0..5 * frame).step_by(500).map(|at| now + at) {
+                        if at == down || at == up {
+                            press.change();
+                        }
+                        if (at - now).is_multiple_of(frame) {
+                            let keys: &[u8] = if press.read(at) { b"D" } else { &[] };
+                            shown.push(pc.pad(keys, &[], none, 0, (0.0, 0.0), at).left_x);
+                        } else if at.is_multiple_of(8_000) {
+                            let keys: &[u8] = if press.look(at) { b"D" } else { &[] };
+                            pc.poll(keys, &[], none, 0, at);
+                        }
+                    }
+                    assert!(
+                        shown.iter().any(|&x| x > 0.24) && shown.last() == Some(&0.0),
+                        "{} ms from {} ms on, in frames of {} ms: {shown:?}",
+                        tap / 1000,
+                        begins / 1000,
+                        frame / 1000
+                    );
+                    now += 5 * frame;
+                }
+            }
+        }
     }
 }

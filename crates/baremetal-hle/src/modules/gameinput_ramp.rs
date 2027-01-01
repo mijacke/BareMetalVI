@@ -4,7 +4,8 @@
 //!
 //! Origin: WinMac, `ramp_steer` in its `gameinput.rs`; changed here in January 2027 (see NOTICE.md): the way from one
 //! lock to the other goes back to the middle first and then out at the slower rate, and no time passed is no move,
-//! so the place depends on the time alone and not on how often it is asked for.
+//! so the place depends on the time alone and not on how often it is asked for. And the ramp runs from the edge of the
+//! dead zone and not from the middle, see [`EDGE`].
 
 /// The time from the middle to full lock.
 const LOCK_S: f32 = 0.11;
@@ -13,7 +14,27 @@ const BACK_S: f32 = 0.06;
 /// The most time one step counts: a key found down after a longer gap went down somewhere in it.
 const LONGEST_S: f32 = 0.1;
 
-/// The steering `dt_s` seconds after it stood at `cur`, with the keys asking for `target`.
+/// Where the steering begins: the title's dead zone as the bindings have it (`past_dead_zone`; the title's own number
+/// is not known, #1245). A press counts as seen at the first read that shows it, which can be a moment after it. At 15
+/// frames a second a short tap is over by the next one, so the first has to steer.
+const EDGE: f32 = 0.24;
+
+/// The stick for a place `at` of the ramp: past the dead zone, or in the middle.
+fn past_edge(at: f32) -> f32 {
+    if at == 0.0 {
+        0.0
+    } else {
+        // From full lock inwards, which is then exactly 1.
+        at.signum() * (1.0 - (1.0 - EDGE) * (1.0 - at.abs()))
+    }
+}
+
+/// The place of the ramp that [`past_edge`] makes `stick` of; the middle for a stick within the dead zone.
+fn within_edge(stick: f32) -> f32 {
+    stick.signum() * ((stick.abs() - EDGE) / (1.0 - EDGE)).max(0.0)
+}
+
+/// The place `dt_s` seconds after it stood at `cur`, with the keys asking for `target`.
 fn ramp_steer(cur: f32, target: f32, dt_s: f32) -> f32 {
     if !dt_s.is_finite() || dt_s <= 0.0 {
         return cur;
@@ -41,6 +62,7 @@ fn ramp_steer(cur: f32, target: f32, dt_s: f32) -> f32 {
 /// The steering as the bindings last left it.
 #[derive(Default)]
 pub(super) struct Steer {
+    /// The place on the ramp.
     at: f32,
     /// When that was, in microseconds.
     last: u64,
@@ -52,12 +74,12 @@ impl Steer {
     pub(super) fn step(&mut self, target: f32, at_the_wheel: bool, now: u64) -> f32 {
         let dt_s = (now.saturating_sub(self.last) as f32 * 1e-6).min(LONGEST_S);
         self.last = now;
-        self.at = if at_the_wheel {
-            ramp_steer(self.at, target, dt_s)
-        } else {
-            target
-        };
-        self.at
+        if !at_the_wheel {
+            self.at = within_edge(target);
+            return target;
+        }
+        self.at = ramp_steer(self.at, within_edge(target), dt_s);
+        past_edge(self.at)
     }
 }
 
@@ -65,11 +87,11 @@ impl Steer {
 mod tests {
     use super::*;
 
-    /// Where the steering is after `total_ms` in steps of `step_ms`, from `from`.
+    /// The place on the ramp after `total_ms` in steps of `step_ms`, from `from`.
     fn after(from: f32, target: f32, step_ms: u64, total_ms: u64) -> f32 {
         let mut steer = Steer { at: from, last: 0 };
         for step in 1..=total_ms / step_ms {
-            let before = steer.at;
+            let before = past_edge(steer.at);
             let next = steer.step(target, true, step * step_ms * 1000);
             assert!((-1.0..=1.0).contains(&next), "{next}");
             assert!(
@@ -126,6 +148,28 @@ mod tests {
             }
         }
         assert!((steer.at - 0.040 / 0.11).abs() < 1e-3, "{}", steer.at);
+    }
+
+    #[test]
+    fn the_steering_begins_past_the_dead_zone_and_ends_where_it_is_asked_to() {
+        let mut steer = Steer::default();
+        // A millisecond after the press the title is told to steer already, and a little.
+        let first = steer.step(1.0, true, 1_000);
+        assert!(first > EDGE && first < EDGE + 0.01, "{first}");
+        assert_eq!(steer.step(0.0, true, 2_000), 0.0);
+        // A stick held part of the way (a drag) ends there, and not further out.
+        for held in [0.5, -0.5] {
+            let mut at = 0.0;
+            for step in 1..=20 {
+                at = steer.step(held, true, 2_000 + step * 8_000);
+            }
+            assert!((at - held).abs() < 1e-6, "{at}");
+            for step in 1..=20 {
+                at = steer.step(0.0, true, 162_000 + step * 8_000);
+            }
+            assert_eq!(at, 0.0);
+            steer = Steer::default();
+        }
     }
 
     #[test]
