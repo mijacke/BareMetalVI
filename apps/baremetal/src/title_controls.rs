@@ -30,7 +30,7 @@ use baremetal_loader::native::NativeImage;
 use baremetal_loader::resolution::{Patched, Place, matches};
 use baremetal_rt::{Cpu, Lifted, is_lifted, replace};
 
-use crate::title_state::{Miss, Reads, Seat, Step, Watch, map_open, ptr_ok};
+use crate::title_state::{Miss, Reads, Seat, Step, Watch, map_gap, map_open, ptr_ok};
 
 /// The map's update, run each frame the map is open.
 const MAP_UPDATE: Place = Place {
@@ -115,6 +115,8 @@ const IN_VEHICLE: [InVehicle; 2] = [
 /// The image, once it is known to be the expected build (zero until then).
 pub(crate) static BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_US: AtomicU64 = AtomicU64::new(0);
+/// The longest time between two of the map's updates.
+static MAP_GAP_US: AtomicU64 = AtomicU64::new(0);
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 static MAP_UPDATE_OWN: OnceLock<Lifted> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
@@ -155,7 +157,10 @@ pub fn install(unit: &Path, image: &NativeImage) -> Result<()> {
 }
 
 unsafe extern "C" fn map_updated(c: *mut Cpu) {
-    LAST_MAP_US.store(now_us(), Ordering::Relaxed);
+    let now = now_us();
+    if let Some(gap) = map_gap(LAST_MAP_US.swap(now, Ordering::Relaxed), now) {
+        MAP_GAP_US.fetch_max(gap, Ordering::Relaxed);
+    }
     // SAFETY: the title's call, which its own function goes on with.
     unsafe {
         MAP_UPDATE_OWN
@@ -178,7 +183,21 @@ fn look() -> TitleState {
     let mut watch = watch();
     let seen = watch.get_or_insert_default();
     let read = |at: u64, out: &mut [u8]| safe_read(at as *const u8, out);
-    look_at(seen, base as u64, &read, last_map, now)
+    let state = look_at(seen, base as u64, &read, last_map, now);
+    let due = seen.looked(now, now_us());
+    drop(watch);
+    if due {
+        log_totals();
+    }
+    state
+}
+
+/// The counts of the reads, the seat and the map so far, as one line of the log: each minute, and for the end of a
+/// run. Nothing if the title was never looked at.
+pub(crate) fn log_totals() {
+    if let Some(seen) = &*watch() {
+        seen.log(MAP_GAP_US.load(Ordering::Relaxed));
+    }
 }
 
 /// How the memory of the title is read: false where it cannot be.
@@ -952,14 +971,15 @@ mod tests {
         // On the map the player is not looked for.
         let (made, now) = (car(), START + 61_000_000);
         let read = |at: u64, out: &mut [u8]| made.read(at, out);
-        let state = look_at(&mut watch, IMAGE, &read, now - 100_000, now);
+        let state = look_at(&mut watch, IMAGE, &read, now - 330_000, now);
         assert_eq!((state.map, state.driving), (true, false));
         let on_foot = car().with(|m| m.driver(TO_OTHER));
         assert_eq!(see(&mut watch, &on_foot, now + 200_000), AT_THE_WHEEL);
     }
 
-    /// The made-up title in real memory, a thing at a time made unreadable: the process goes on. A process for each,
-    /// as the image's place is the process's, and a read that is not checked ends it.
+    /// The made-up title in real memory, a thing at a time made unreadable: the process goes on, and the log's line
+    /// names the step. A process for each, as the image's place and the numbers are the process's, and a read that
+    /// is not checked ends it.
     #[test]
     fn an_unreadable_pointer_does_not_end_the_run() {
         const THING: &str = "TEST_TITLE_CONTROLS_THING";
@@ -969,6 +989,9 @@ mod tests {
                     .args(["--exact", "--nocapture"])
                     .arg("title_controls::tests::an_unreadable_pointer_does_not_end_the_run")
                     .env(THING, i.to_string())
+                    .env("NO_COLOR", "1")
+                    .env_remove("RUST_LOG")
+                    .env_remove(baremetal_core::switches::LOG.name)
                     .output()
                     .unwrap();
                 let said = String::from_utf8_lossy(&out.stderr);
@@ -977,10 +1000,14 @@ mod tests {
                     "{step:?} {page:#x}: {}\n{said}",
                     out.status
                 );
+                let name = Miss::Unread(*step).to_string();
+                let counted = format!("refused={}:1", name.strip_prefix("unread:").unwrap());
+                assert!(said.contains(&counted), "{counted}: {said}");
             }
             return;
         };
         let page = THINGS[thing.parse::<usize>().unwrap()].1;
+        baremetal_core::logging::init("info");
         // SAFETY: fresh memory of this process, which ends with the test; the writes are inside it.
         unsafe {
             let base = alloc(None, END as usize, Protect::READ_WRITE).unwrap();
@@ -988,11 +1015,13 @@ mod tests {
                 base.add(at as usize)
                     .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
             }
+            log_totals();
             assert_eq!(look(), TitleState::default(), "the title is not known yet");
             BASE.store(base as usize, Ordering::Release);
             assert!(look().driving);
             protect(base.add(page as usize), PAGE as usize, Protect::NO_ACCESS).unwrap();
         }
         assert!(look().driving);
+        log_totals();
     }
 }

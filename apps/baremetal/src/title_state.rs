@@ -8,8 +8,11 @@ use std::fmt;
 
 use baremetal_hle::modules::gameinput::TitleState;
 
-/// The map counts as open this long after its last update.
-const MAP_LIVE_US: u64 = 250_000;
+/// The map counts as open this long after its last update. The title updates it once a frame, and the longest frame
+/// of a drive was 330 ms; shorter than a frame, the map would close and open again at each.
+const MAP_LIVE_US: u64 = 500_000;
+/// A map that opens again this soon was closed by [`MAP_LIVE_US`], not by the player.
+const MAP_FLIP_US: u64 = 1_000_000;
 
 /// How long a seat outlives the title's word that the player is not at the controls, in µs. The misses seen in
 /// WinMac last 130 to 200 ms; on the on-foot keys the mouse buttons are the triggers, which a vehicle takes as gas
@@ -19,10 +22,22 @@ const SEAT_HOLD_US: u64 = 400_000;
 /// behind it (#1245): too short, and W stops being the throttle in a long gap; too long, and after getting out W is
 /// still the right trigger, which shoots.
 const SEAT_UNREAD_US: u64 = 2_000_000;
+/// A seat read again this long after the first miss counts as the same seat, in the log's numbers only.
+const SEAT_BACK_US: u64 = 10_000_000;
+
+/// How often the numbers go to the log.
+const LOG_EVERY_US: u64 = 60_000_000;
 
 /// Whether the map is open at `now`, last updated at `last_map` (0: never).
 pub(crate) fn map_open(last_map: u64, now: u64) -> bool {
     last_map != 0 && now.saturating_sub(last_map) < MAP_LIVE_US
+}
+
+/// The time between two of the map's updates, if the map was open all along; the longest one says whether
+/// [`MAP_LIVE_US`] is long enough.
+pub(crate) fn map_gap(last_map: u64, now: u64) -> Option<u64> {
+    let gap = now.saturating_sub(last_map);
+    (last_map != 0 && gap < MAP_LIVE_US + MAP_FLIP_US).then_some(gap)
 }
 
 pub(crate) fn ptr_ok(at: u64) -> bool {
@@ -186,12 +201,46 @@ pub(crate) struct Reads {
     pub(crate) unexpected: PerStep,
 }
 
-/// The title from poll to poll: what holds over a failed read.
+/// What became of the seat since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SeatCounts {
+    /// The reads began to miss a seat, ...
+    lost: u64,
+    /// ... and read it again while it was held, ...
+    kept: u64,
+    /// ... or the hold ran out, ...
+    ended: u64,
+    /// ... and then it was read again all the same: the keys were the on-foot ones in between.
+    back: u64,
+    /// The longest time until a seat was read again, held or not.
+    longest_us: u64,
+    /// The first miss of each loss.
+    on_foot: PerStep,
+    unread: PerStep,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MapCounts {
+    opened: u64,
+    /// Opened again within [`MAP_FLIP_US`].
+    flips: u64,
+}
+
+/// The title from poll to poll: what holds over a failed read, and the numbers for the log.
 #[derive(Default)]
 pub(crate) struct Watch {
     hold: SeatHold,
+    /// The loss that goes on: when it began, and with what.
+    gap: Option<(u64, Miss)>,
+    map: bool,
+    map_closed: Option<u64>,
     shown: Option<(bool, bool, Option<bool>)>,
     pub(crate) reads: Reads,
+    looks: u64,
+    spent_us: u64,
+    logged: u64,
+    seats: SeatCounts,
+    maps: MapCounts,
 }
 
 impl Watch {
@@ -204,8 +253,9 @@ impl Watch {
         unarmed: bool,
         now: u64,
     ) -> TitleState {
+        self.count_map(map, now);
         let why = seat.and_then(Result::err);
-        let seat = self.hold.update(seat, now);
+        let seat = self.seat(seat, now);
         if self.shown.replace((map, playing, seat)) != Some((map, playing, seat)) {
             tracing::info!(
                 map,
@@ -217,6 +267,93 @@ impl Watch {
             );
         }
         state_of(map, playing, seat, unarmed)
+    }
+
+    /// The seat to act on, its losses counted.
+    fn seat(&mut self, read: Option<Seat>, now: u64) -> Option<bool> {
+        let before = self.hold.seat;
+        let seat = self.hold.update(read, now);
+        match read {
+            None => self.gap = None,
+            Some(Err(miss)) => {
+                if before.is_some() && self.gap.is_none() {
+                    self.gap = Some((now, miss));
+                    self.seats.lost += 1;
+                    match miss {
+                        Miss::OnFoot(step) => self.seats.on_foot.add(step),
+                        Miss::Unread(step) => self.seats.unread.add(step),
+                    }
+                }
+                self.seats.ended += u64::from(before.is_some() && seat.is_none());
+            }
+            Some(Ok(_)) => {
+                if let Some((since, miss)) = self.gap.take() {
+                    let gap = now.saturating_sub(since);
+                    if before.is_some() {
+                        self.seats.kept += 1;
+                    } else if gap < SEAT_BACK_US {
+                        self.seats.back += 1;
+                        tracing::info!(
+                            gap_ms = gap / 1000,
+                            first = %miss,
+                            "controls: the seat is read again, after it was given up"
+                        );
+                    }
+                    if gap < SEAT_BACK_US {
+                        self.seats.longest_us = self.seats.longest_us.max(gap);
+                    }
+                }
+            }
+        }
+        seat
+    }
+
+    fn count_map(&mut self, map: bool, now: u64) {
+        if map == self.map {
+            return;
+        }
+        self.map = map;
+        if map {
+            self.maps.opened += 1;
+            let closed = self.map_closed.map(|at| now.saturating_sub(at));
+            self.maps.flips += u64::from(closed.is_some_and(|closed| closed < MAP_FLIP_US));
+        } else {
+            self.map_closed = Some(now);
+        }
+    }
+
+    /// One look at the title, begun at `begun` and done at `done`. Whether the numbers are due in the log.
+    pub(crate) fn looked(&mut self, begun: u64, done: u64) -> bool {
+        self.looks += 1;
+        self.spent_us += done.saturating_sub(begun);
+        let due = done.saturating_sub(self.logged) >= LOG_EVERY_US;
+        if due {
+            self.logged = done;
+        }
+        due
+    }
+
+    /// The numbers since the start, in one line; `map_gap_us` is the longest [`map_gap`].
+    pub(crate) fn log(&self, map_gap_us: u64) {
+        let (reads, seats, maps) = (&self.reads, &self.seats, &self.maps);
+        tracing::info!(
+            looks = self.looks,
+            reads = reads.made,
+            spent_ms = self.spent_us / 1000,
+            refused = %reads.refused,
+            unexpected = %reads.unexpected,
+            seat_lost = seats.lost,
+            seat_kept = seats.kept,
+            seat_ended = seats.ended,
+            seat_back = seats.back,
+            seat_longest_ms = seats.longest_us / 1000,
+            seat_on_foot = %seats.on_foot,
+            seat_unread = %seats.unread,
+            map_opened = maps.opened,
+            map_flips = maps.flips,
+            map_gap_ms = map_gap_us / 1000,
+            "controls: the title's state since the start"
+        );
     }
 }
 
@@ -311,5 +448,83 @@ mod tests {
         hold.update(IN_PLANE, 10);
         assert_eq!(hold.update(Some(Ok(None)), 20), PLANE);
         assert_eq!(hold.update(IN_CAR, 30), CAR);
+    }
+
+    #[test]
+    fn the_map_stays_open_from_one_slow_frame_to_the_next() {
+        assert!(!map_open(0, 1_000));
+        let mut watch = Watch::default();
+        for frame in 0..10 {
+            let drawn = 1_000_000 + frame * 330_000;
+            for poll in (0..330_000).step_by(8_000) {
+                let now = drawn + poll;
+                let map = map_open(drawn, now);
+                assert!(map, "{poll} us after the frame");
+                watch.state(map, true, None, false, now);
+            }
+            assert_eq!(map_gap(drawn, drawn + 330_000), Some(330_000));
+        }
+        assert_eq!((watch.maps.opened, watch.maps.flips), (1, 0));
+        let closed = 1_000_000 + 9 * 330_000 + MAP_LIVE_US;
+        assert!(!map_open(closed - MAP_LIVE_US, closed));
+        // A frame longer than the limit is a flip; a map opened anew some time later is not, and its time apart
+        // from the last one is no frame.
+        watch.state(false, true, None, false, closed);
+        watch.state(true, true, None, false, closed + 300_000);
+        assert_eq!((watch.maps.opened, watch.maps.flips), (2, 1));
+        watch.state(false, true, None, false, closed + 900_000);
+        watch.state(true, true, None, false, closed + 5_000_000);
+        assert_eq!((watch.maps.opened, watch.maps.flips), (3, 1));
+        assert_eq!(map_gap(1_000_000, 6_000_000), None);
+        assert_eq!(map_gap(0, 1_000), None);
+    }
+
+    #[test]
+    fn each_loss_of_the_seat_is_counted_with_what_it_began_with() {
+        let mut watch = Watch::default();
+        // On foot nothing is lost.
+        watch.seat(ON_FOOT, 0);
+        watch.seat(UNREAD, 10);
+        assert_eq!(watch.seats, SeatCounts::default());
+        // Held over 130 ms.
+        watch.seat(IN_CAR, 1_000_000);
+        watch.seat(UNREAD, 1_010_000);
+        watch.seat(ON_FOOT, 1_100_000);
+        watch.seat(IN_CAR, 1_140_000);
+        // Given up, and read again three seconds after the first miss.
+        watch.seat(ON_FOOT, 2_000_000);
+        watch.seat(ON_FOOT, 2_500_000);
+        watch.seat(ON_FOOT, 4_000_000);
+        watch.seat(IN_CAR, 5_000_000);
+        // Got out, and into the next car a minute later.
+        watch.seat(ON_FOOT, 6_000_000);
+        watch.seat(ON_FOOT, 7_000_000);
+        watch.seat(IN_CAR, 66_000_000);
+        // A pause in the middle of a miss ends the loss, whatever comes after.
+        watch.seat(UNREAD, 67_000_000);
+        watch.seat(None, 67_010_000);
+        watch.seat(IN_CAR, 90_000_000);
+        let counts = watch.seats;
+        assert_eq!(
+            (counts.lost, counts.kept, counts.ended, counts.back),
+            (4, 1, 2, 1)
+        );
+        assert_eq!(counts.longest_us, 3_000_000);
+        assert_eq!(counts.on_foot.to_string(), "driver:2");
+        assert_eq!(counts.unread.to_string(), "vehicle:2");
+    }
+
+    #[test]
+    fn the_numbers_are_due_once_a_minute() {
+        let mut watch = Watch::default();
+        let due: Vec<u64> = (1..=150)
+            .map(|second| second * 1_000_000)
+            .filter(|&now| watch.looked(now - 30, now))
+            .collect();
+        assert_eq!(due, [60_000_000, 120_000_000]);
+        assert_eq!((watch.looks, watch.spent_us), (150, 150 * 30));
+        assert_eq!(PerStep::default().to_string(), "none");
+        assert_eq!(Miss::Unread(Step::Weapon).to_string(), "unread:weapon");
+        assert_eq!(Miss::OnFoot(Step::Flags).to_string(), "on_foot:flags");
     }
 }
