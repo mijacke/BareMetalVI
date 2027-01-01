@@ -1252,6 +1252,7 @@ fn vk_to_scan_code(vk: u8) -> u32 {
         0xA1 => 0x36, // Right Shift
         0xA4 => 0x38, // Left Alt
         0x20 => 0x39, // Space
+        0x14 => 0x3A, // Caps Lock
         0x70 => 0x3B, // F1
         0x71 => 0x3C, // F2
         0x72 => 0x3D, // F3
@@ -1264,6 +1265,21 @@ fn vk_to_scan_code(vk: u8) -> u32 {
         0x79 => 0x44, // F10
         0x7A => 0x57, // F11
         0x7B => 0x58, // F12
+        0x6A => 0x37, // Keypad *
+        0x67 => 0x47, // Keypad 7
+        0x68 => 0x48, // Keypad 8
+        0x69 => 0x49, // Keypad 9
+        0x6D => 0x4A, // Keypad -
+        0x64 => 0x4B, // Keypad 4
+        0x65 => 0x4C, // Keypad 5
+        0x66 => 0x4D, // Keypad 6
+        0x6B => 0x4E, // Keypad +
+        0x61 => 0x4F, // Keypad 1
+        0x62 => 0x50, // Keypad 2
+        0x63 => 0x51, // Keypad 3
+        0x60 => 0x52, // Keypad 0
+        0x6E => 0x53, // Keypad .
+        0x6F => 0xE035, // Keypad /
         0xA3 => 0xE01D, // Right Ctrl
         0xA5 => 0xE038, // Right Alt
         0x24 => 0xE047, // Home
@@ -2419,6 +2435,23 @@ mod tests {
         let pr2 = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(pr2), PadState::default());
         release(pr2);
+    }
+
+    #[test]
+    fn the_keypad_and_caps_lock_have_their_ps2_scan_codes() {
+        // 0 to 9, then * + - . and /; no key of a US keyboard is VK_SEPARATOR (0x6C).
+        let digits = [0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49];
+        let keypad = (0x60..).zip(digits);
+        let signs = [(0x6A, 0x37), (0x6B, 0x4E), (0x6C, 0), (0x6D, 0x4A), (0x6E, 0x53), (0x6F, 0xE035), (0x14, 0x3A)];
+        for (vk, code) in keypad.chain(signs) {
+            assert_eq!(vk_to_scan_code(vk), code, "{vk:#x}");
+        }
+        // Each key its own.
+        let mut codes: Vec<u32> = (0..=0xFF).map(vk_to_scan_code).filter(|&code| code != 0).collect();
+        let all = codes.len();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), all);
     }
 
     #[test]
