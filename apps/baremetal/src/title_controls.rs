@@ -31,6 +31,8 @@ use baremetal_loader::native::NativeImage;
 use baremetal_loader::resolution::{Patched, Place, matches};
 use baremetal_rt::{Cpu, Lifted, is_lifted, replace};
 
+use crate::title_state::{map_open, ptr_ok, state_of};
+
 /// The map's update, run each frame the map is open.
 const MAP_UPDATE: Place = Place {
     at: 0x232_2ea0,
@@ -66,8 +68,6 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const CAMERA_SENS: f32 = 0.0015;
 const RSP: usize = 4;
 const RSI: usize = 6;
-/// The map counts as open this long after its last update.
-const MAP_LIVE_US: u64 = 250_000;
 
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
@@ -267,8 +267,7 @@ fn look() -> TitleState {
     if base == 0 {
         return TitleState::default();
     }
-    let last_map = LAST_MAP_US.load(Ordering::Relaxed);
-    let map = last_map != 0 && now_us().saturating_sub(last_map) < MAP_LIVE_US;
+    let map = map_open(LAST_MAP_US.load(Ordering::Relaxed), now_us());
     // SAFETY: `base` is the verified image; every pointer is checked before it is read through.
     let (playing, seat, unarmed) = unsafe {
         let playing = in_play(base);
@@ -292,13 +291,7 @@ fn look() -> TitleState {
             "controls: the title's state changed"
         );
     }
-    TitleState {
-        driving: seat == Some(false),
-        flying: seat == Some(true),
-        map,
-        unarmed,
-        playing,
-    }
+    state_of(map, playing, seat, unarmed)
 }
 
 /// # Safety
@@ -312,10 +305,6 @@ unsafe fn in_play(base: usize) -> bool {
             && *((base + SYS_PAUSE) as *const u8) == 0
             && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
     }
-}
-
-fn ptr_ok(at: u64) -> bool {
-    at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
 /// The component `comp_id` of entity `ent_idx` in a component table.

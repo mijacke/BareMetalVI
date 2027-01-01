@@ -26,6 +26,8 @@ mod start_pool;
 mod stream_stop;
 #[cfg(target_os = "macos")]
 mod title_controls;
+#[cfg(target_os = "macos")]
+mod title_state;
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod upscale_to_output;
