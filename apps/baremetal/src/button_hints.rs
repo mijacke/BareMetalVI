@@ -25,6 +25,7 @@ use baremetal_core::button_hints::{self, Hints, Look};
 use baremetal_core::pad::{PadControl, fallback_key};
 use baremetal_core::switches::BUTTON_HINTS;
 use baremetal_game::prompts::{self, Style, hook};
+use baremetal_gpu::native::safe_read;
 use baremetal_loader::resolution::{Patched, Place, matches};
 use baremetal_rt::Binding;
 
@@ -60,8 +61,9 @@ const LOOKUP_METHOD: Place = Place {
 };
 const LOOKUP_METHOD_POINTER: usize = 0x672_9be0;
 
-/// What [`LOOKUP_METHOD`] reads to make the lookup's arguments (read from its code): a script value's object at +0x10; a string object's text at +0 and length at +0x20; the method's
-/// third argument leads to the virtual machine and the domain.
+/// What [`LOOKUP_METHOD`] reads to make the lookup's arguments (read from its code): a script value's object at +0x10;
+/// a string object's text at +0 and length at +0x20; the method's third argument leads to the virtual machine and the
+/// domain.
 const VALUE_OBJECT_AT: usize = 0x10;
 const STRING_LENGTH_AT: usize = 0x20;
 const CALLER_BUSY_AT: usize = 0xb8;
@@ -69,6 +71,8 @@ const TRAITS_AT: usize = 0x10;
 const TRAITS_FILE_AT: usize = 0x28;
 const TRAITS_DOMAIN_AT: usize = 0x40;
 const FILE_VM_AT: usize = 0x98;
+/// The longest class name the hook looks at.
+const LONGEST_NAME: usize = 256;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -211,43 +215,91 @@ unsafe extern "C" fn movie_address(this: u64, out: u64, location: u64) {
     unsafe { hook::on_movie_address(this as usize, out as usize, location as usize) }
 }
 
-/// In the table entry of [`LOOKUP_METHOD`], with its six arguments: the fourth is where the answer goes and the sixth
-/// the script value that names the class.
-unsafe extern "C" fn lookup_method(a: u64, caller: u64, this: u64, out: u64, e: u64, name: u64) {
-    // SAFETY: the title's own arguments, read as the method reads them.
-    let answered = unsafe { lookup(caller as usize, this as usize, name as usize) }
-        // SAFETY: as above; the hook checks the name and the answer.
-        .is_some_and(|(vm, domain, text, len)| unsafe {
-            hook::on_class_lookup(vm, domain, out as usize, text, len)
+/// In the table entry of [`LOOKUP_METHOD`], with its six arguments: the fourth is where the answer goes, the fifth how
+/// many values the script passed and the sixth the first of them, which names the class.
+unsafe extern "C" fn lookup_method(
+    a: u64,
+    caller: u64,
+    this: u64,
+    out: u64,
+    count: u64,
+    name: u64,
+) {
+    // The count is 32 bits wide; what the rest of its place holds says nothing.
+    let count_given = count as u32;
+    if count_given == 0 {
+        // Were every call like this one, no prompt would change and nothing else would say why.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("button hints: a class lookup names no class"));
+    }
+    let answered = class_name(count_given, name as usize)
+        .filter(|name| hook::answers(name.as_bytes()))
+        .and_then(|name| Some((name, domain_of(caller as usize, this as usize)?)))
+        .is_some_and(|(name, (vm, domain))| {
+            let name = name.as_bytes();
+            // SAFETY: the title's own arguments, and a name of ours that lives for the call.
+            unsafe {
+                let text = name.as_ptr() as usize;
+                hook::on_class_lookup(vm, domain, out as usize, text, name.len() as u32)
+            }
         });
     if !answered {
-        baremetal_rt::call_guest(title(LOOKUP_METHOD), &[a, caller, this, out, e, name], 0);
+        let arguments = [a, caller, this, out, count, name];
+        baremetal_rt::call_guest(title(LOOKUP_METHOD), &arguments, 0);
     }
 }
 
-/// The lookup's arguments as [`LOOKUP_METHOD`] makes them on its usual path: the virtual machine, the domain, the
-/// name's text and its length. `None` on its other paths (no name, or a caller that is being unloaded), which stay
-/// the method's own.
-///
-/// # Safety
-/// The method's second, third and sixth arguments.
-unsafe fn lookup(caller: usize, this: usize, name: usize) -> Option<(usize, usize, usize, u32)> {
-    let word = |at: usize| (at != 0).then(|| unsafe { (at as *const usize).read_unaligned() });
-    if name == 0 || caller == 0 || this == 0 {
+/// `N` bytes of the title's at `at` + `offset`; `None` where nothing can be read. What its objects lead to is not
+/// trusted: a value that is no string has a number where a string has its address.
+fn read<const N: usize>(at: usize, offset: usize) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    let from = at.checked_add(offset).filter(|_| at != 0)?;
+    safe_read(from as *const u8, &mut bytes).then_some(bytes)
+}
+
+fn word(at: usize, offset: usize) -> Option<usize> {
+    read(at, offset).map(usize::from_le_bytes)
+}
+
+/// A class name, copied from the title's.
+struct ClassName {
+    bytes: [u8; LONGEST_NAME],
+    len: usize,
+}
+
+impl ClassName {
+    fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or_default()
+    }
+}
+
+/// The name a script passed at `value`, the first of `count` values, read as [`LOOKUP_METHOD`] reads it. `None` with
+/// no value, for one that is no string, and for a name longer than any the hook answers.
+fn class_name(count: u32, value: usize) -> Option<ClassName> {
+    if count == 0 {
         return None;
     }
-    // SAFETY: the script value and the objects it and the arguments lead to, alive for the call.
-    unsafe {
-        let string = word(name + VALUE_OBJECT_AT)?;
-        if string == 0 || *((caller + CALLER_BUSY_AT) as *const u8) != 0 {
-            return None;
-        }
-        let traits = word(this + TRAITS_AT)?;
-        let vm = word(word(traits + TRAITS_FILE_AT)? + FILE_VM_AT)?;
-        let domain = word(traits + TRAITS_DOMAIN_AT)?;
-        let len = ((string + STRING_LENGTH_AT) as *const u32).read_unaligned();
-        Some((vm, domain, word(string)?, len))
+    let string = word(value, VALUE_OBJECT_AT)?;
+    let len = u32::from_le_bytes(read(string, STRING_LENGTH_AT)?) as usize;
+    let mut name = ClassName {
+        bytes: [0; LONGEST_NAME],
+        len,
+    };
+    let into = name.bytes.get_mut(..len).filter(|into| !into.is_empty())?;
+    let text = word(string, 0).filter(|&text| text != 0)?;
+    safe_read(text as *const u8, into).then_some(name)
+}
+
+/// The virtual machine and the domain the lookup is made in, as [`LOOKUP_METHOD`] finds them on its usual path from
+/// its second and third arguments. `None` on its other path (a caller that is being unloaded), which stays the
+/// method's own.
+fn domain_of(caller: usize, this: usize) -> Option<(usize, usize)> {
+    if read::<1>(caller, CALLER_BUSY_AT)? != [0] {
+        return None;
     }
+    let traits = word(this, TRAITS_AT)?;
+    let vm = word(word(traits, TRAITS_FILE_AT)?, FILE_VM_AT)?;
+    Some((vm, word(traits, TRAITS_DOMAIN_AT)?))
 }
 
 /// The keys the prompts show for each control: the stand-in pad's (`gameinput.rs`), and with mouse look the mouse
@@ -341,33 +393,89 @@ mod tests {
         assert_eq!(keys, menu);
     }
 
+    /// What the lookup's script method is called with: a value that names `Class`, and the objects `this` leads to.
+    struct Call {
+        words: Box<[usize; 64]>,
+        caller: [u8; 256],
+    }
+
+    const TEXT: &[u8] = b"Class";
+
+    impl Call {
+        fn new() -> Call {
+            let mut words = Box::new([0usize; 64]);
+            let at = words.as_ptr() as usize;
+            // A value at word 0 whose object is the string at word 8; `this` at word 16 leads to the traits at
+            // word 24.
+            words[2] = at + 8 * 8;
+            words[8] = TEXT.as_ptr() as usize;
+            words[12] = TEXT.len();
+            words[16 + 2] = at + 24 * 8;
+            words[24 + 5] = at + 40 * 8;
+            words[24 + 8] = 0xd0;
+            words[40 + 0x98 / 8] = 0x77;
+            Call {
+                words,
+                caller: [0; 256],
+            }
+        }
+
+        fn at(&self, word: usize) -> usize {
+            self.words.as_ptr() as usize + word * 8
+        }
+
+        fn name(&self, count: u32) -> Option<Vec<u8>> {
+            class_name(count, self.at(0)).map(|name| name.as_bytes().to_vec())
+        }
+
+        fn domain(&self) -> Option<(usize, usize)> {
+            domain_of(self.caller.as_ptr() as usize, self.at(16))
+        }
+    }
+
     #[test]
     fn the_lookups_arguments_are_read_as_the_method_reads_them() {
-        let mut words = [0usize; 64];
-        let at = words.as_mut_ptr() as usize;
-        let text = b"Class";
-        // A value at word 0 whose object is the string at word 8; `this` at word 16 leads to the traits at word 24.
-        words[2] = at + 8 * 8;
-        words[8] = text.as_ptr() as usize;
-        words[12] = text.len();
-        words[16 + 2] = at + 24 * 8;
-        words[24 + 5] = at + 40 * 8;
-        words[24 + 8] = 0xd0;
-        words[40 + 0x98 / 8] = 0x77;
-        std::hint::black_box(&mut words);
-        let caller = [0u8; 256];
-        // SAFETY: every address read is in the arrays above.
-        unsafe {
-            let got = lookup(caller.as_ptr() as usize, at + 16 * 8, at);
-            assert_eq!(got, Some((0x77, 0xd0, text.as_ptr() as usize, 5)));
-            assert_eq!(
-                lookup(caller.as_ptr() as usize, at + 16 * 8, at + 32 * 8),
-                None,
-                "a value with no string"
-            );
-            let mut busy = [0u8; 256];
-            busy[CALLER_BUSY_AT] = 1;
-            assert_eq!(lookup(busy.as_ptr() as usize, at + 16 * 8, at), None);
+        let mut call = Call::new();
+        assert_eq!(call.name(1).as_deref(), Some(TEXT));
+        assert_eq!(call.domain(), Some((0x77, 0xd0)));
+        assert!(
+            class_name(1, call.at(32)).is_none(),
+            "a value with no string"
+        );
+        call.caller[CALLER_BUSY_AT] = 1;
+        assert_eq!(call.domain(), None);
+    }
+
+    #[test]
+    fn a_lookup_without_arguments_has_no_name() {
+        let call = Call::new();
+        assert_eq!(call.name(0), None, "what is at the address is not a value");
+        assert_eq!(call.name(2).as_deref(), Some(TEXT));
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_read_gives_no_name_and_no_domain() {
+        // The first page, which is never mapped; a number where a string has its address; the last one there is.
+        for wild in [0x10, 100.5f64.to_bits() as usize, usize::MAX] {
+            for word in [2, 8] {
+                let mut call = Call::new();
+                call.words[word] = wild;
+                assert_eq!(call.name(1), None, "{wild:#x} at word {word}");
+            }
+            for word in [18, 29] {
+                let mut call = Call::new();
+                call.words[word] = wild;
+                assert_eq!(call.domain(), None, "{wild:#x} at word {word}");
+            }
+            let call = Call::new();
+            assert!(class_name(1, wild).is_none());
+            assert_eq!(domain_of(wild, call.at(16)), None);
+        }
+        // A length that no class name has.
+        for len in [0, LONGEST_NAME + 1, usize::MAX] {
+            let mut call = Call::new();
+            call.words[12] = len;
+            assert_eq!(call.name(1), None, "{len}");
         }
     }
 }

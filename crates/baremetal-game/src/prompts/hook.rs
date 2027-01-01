@@ -756,6 +756,14 @@ fn live_names() -> &'static [Box<[u8]>] {
     })
 }
 
+/// Whether [`on_class_lookup`] may answer for the class `name`: one of the
+/// title's icons, or a question of our live icons. For any other the host
+/// need not work out the rest of the lookup.
+#[must_use]
+pub fn answers(name: &[u8]) -> bool {
+    name == LOOK_PROBE || name.starts_with(ICON_CLASS)
+}
+
 /// The class to look up in place of `name`: an icon class of the title's
 /// becomes that icon's live class, which shows every look, when every icon
 /// movie served exports it; the live icons' probe becomes the marker of the
@@ -1255,6 +1263,18 @@ mod tests {
     fn each_look_has_its_own_place_in_the_list() {
         for (place, style) in super::LOOKS.into_iter().enumerate() {
             assert_eq!(super::look_index(style), place, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn only_icons_and_the_live_icons_questions_are_answered_for() {
+        let icon = [ICON_CLASS, b"30"].concat();
+        for name in [icon.as_slice(), LOOK_PROBE] {
+            assert!(super::answers(name));
+        }
+        for name in [b"".as_slice(), b"flash.display.Sprite", b"wm_live.LiveIcon"] {
+            assert!(!super::answers(name));
+            assert_eq!(redirected(name), None);
         }
     }
 
