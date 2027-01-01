@@ -185,8 +185,13 @@ const _: () = assert!(
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
-    /// Keys held down; none while the title's window lacks focus.
+    /// Keys held down, apart from those that come to [`Self::presses`] by events; none while the title's window
+    /// lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Where the host's keys wait for the title's reads.
+    fn presses(&self) -> &'static Mutex<press::Keys> {
+        Box::leak(Box::new(Mutex::new(press::Keys::new())))
+    }
     /// The mouse, `None` when there is none (the default).
     fn mouse(&mut self) -> Option<MouseState> {
         None
@@ -482,11 +487,15 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// The input latch and stick dead zone.
     slow: slow::Slow,
+    /// The keys, and the presses the title has not read yet.
+    keys: &'static Mutex<press::Keys>,
+    /// The live controller at the last poll, past its dead zone and its latch.
+    controller: PadState,
     mouse_sensitivity: Option<f64>,
     stand_in_base: Option<PadState>,
     /// The controls file's bindings, when there is one; else the fixed table.
     bound: Option<Bound>,
-    /// The keys held at the last poll, as virtual keys, for the bindings.
+    /// The keys the bindings were last told of, as virtual keys.
     down: Vec<u8>,
     /// Whether the keyboard drives a stand-in pad while no real one is connected
     /// (`BAREMETAL_MOUSE=only` drops it).
@@ -521,6 +530,7 @@ pub(crate) fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        let keys = source.presses();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 functions: AtomicPtr::new(INPUT.0.as_ptr().cast_mut()),
@@ -534,6 +544,8 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 slow: slow::Slow::default(),
+                keys,
+                controller: PadState::default(),
                 mouse_sensitivity: None,
                 stand_in_base: None,
                 bound: None,
@@ -662,21 +674,27 @@ impl State {
             let pad = self.slow.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad && self.stand_in).then(|| match &mut self.bound {
-            Some(bound) => {
-                let live = self.slow.dead_zone_pad(*lock(&LIVE_PAD));
-                let buttons = if self.mouse_sensitivity.is_some() { lock(&LIVE_MOUSE).raw.buttons } else { 0 };
-                let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-                let pressed = just_pressed(&self.down, &down);
-                self.down = down;
-                bound.poll(&self.down, &pressed, live, buttons, now)
+        let (keys, typed) = {
+            let mut presses = lock(self.keys);
+            presses.poll(keys);
+            (presses.pad.look(now), presses.keyboard.look(now))
+        };
+        let controller = (!any_pad && self.stand_in).then(|| self.slow.dead_zone_pad(*lock(&LIVE_PAD)));
+        let fallback = self.slow.latch(FALLBACK, controller, now).map(|controller| {
+            self.controller = controller;
+            let pressed = self.tell(&keys);
+            match &mut self.bound {
+                Some(bound) => {
+                    let mouse = self.mouse_sensitivity.is_some();
+                    let buttons = if mouse { lock(&LIVE_MOUSE).look.held(now) } else { 0 };
+                    bound.poll(&self.down, &pressed, controller, buttons, now)
+                }
+                None => merge_pad(controller, fallback(&keys)),
             }
-            None => stand_in_pad(&keys, &self.slow),
         });
-        let fallback = self.slow.latch(FALLBACK, fallback, now);
         let update_fallback = if self.mouse_sensitivity.is_some() {
             if fallback.is_none() || live_pad_active() {
-                lock(&LIVE_MOUSE).look.clear();
+                lock(&LIVE_MOUSE).look.give_way();
             }
             // Leave a mouse sample in history until the next title read or a host pad change.
             std::mem::replace(&mut self.stand_in_base, fallback) != fallback
@@ -686,34 +704,52 @@ impl State {
         if update_fallback {
             self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(typed)), now, &mut events);
         events
     }
 
-    fn sample_mouse_look(&mut self, devices: &[Device; DEVICES]) {
-        let (Some(sensitivity), Some(base)) = (self.mouse_sensitivity, self.stand_in_base) else {
-            return;
-        };
-        let physical_active = live_pad_active();
-        let mut mouse = lock(&LIVE_MOUSE);
-        let pad = if physical_active {
-            mouse.look.clear();
-            base
-        } else {
-            let held = mouse.raw.buttons;
-            let speed = self.bound.as_ref().map_or(1.0, Bound::mouse_speed);
-            let (sample, motion) = mouse.look.sample(held, sensitivity * speed);
-            let pad = match &mut self.bound {
-                // The poll that saw a key go down has told the bindings already.
-                Some(bound) => bound.pad(&self.down, &[], sample, held, motion, now()),
-                None => merge_pad(base, sample),
-            };
-            if sample.right_x != 0.0 || sample.right_y != 0.0 {
-                tracing::trace!(right_x = pad.right_x, right_y = pad.right_y, "stand-in mouse look");
+    /// Tells the bindings which keys are down. Returns those that just went down: the poll or the read that sees a
+    /// press first has them, and no other.
+    fn tell(&mut self, keys: &[KeyState]) -> Vec<u8> {
+        let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        let pressed = just_pressed(&self.down, &down);
+        self.down = down;
+        pressed
+    }
+
+    /// The title reads the stand-in pad: a reading of the keys and the mouse as it is to see them now.
+    fn read_stand_in(&mut self, devices: &[Device; DEVICES]) {
+        let now = now();
+        let keys = lock(self.keys).pad.read(now);
+        let pressed = self.tell(&keys);
+        let (sample, buttons, motion) = match self.mouse_sensitivity {
+            Some(sensitivity) => {
+                let speed = self.bound.as_ref().map_or(1.0, Bound::mouse_speed);
+                let look = &mut lock(&LIVE_MOUSE).look;
+                if live_pad_active() {
+                    look.give_way();
+                    (PadState::default(), look.held(now), (0.0, 0.0))
+                } else {
+                    look.sample(now, sensitivity * speed)
+                }
             }
-            pad
+            None => Default::default(),
         };
-        self.update(devices, FALLBACK, Some(Value::Pad(pad)), now(), &mut Vec::new());
+        let pad = match &mut self.bound {
+            Some(bound) => bound.pad(&self.down, &pressed, sample, buttons, motion, now),
+            None => merge_pad(merge_pad(self.controller, fallback(&keys)), sample),
+        };
+        if sample.right_x != 0.0 || sample.right_y != 0.0 {
+            tracing::trace!(right_x = pad.right_x, right_y = pad.right_y, "stand-in mouse look");
+        }
+        self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut Vec::new());
+    }
+
+    /// The title reads the keyboard, apart from the pad.
+    fn read_keyboard(&mut self, devices: &[Device; DEVICES]) {
+        let now = now();
+        let keys = lock(self.keys).keyboard.read(now);
+        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut Vec::new());
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -1061,38 +1097,25 @@ fn live_pad_active() -> bool {
         || pad.left_x.hypot(pad.left_y).max(pad.right_x.hypot(pad.right_y)) > 0.1
 }
 
-/// Stand-in pad state: on macOS, merges any live physical `GCController` pad
-/// with the keyboard and `BAREMETAL_KEYS`; on Windows, keyboard fallback only.
-/// The controller's sticks go through the dead zone first (`BAREMETAL_STICK_DEADZONE`).
-fn stand_in_pad(keys: &[KeyState], slow: &slow::Slow) -> PadState {
-    let kb = fallback(keys);
-    {
-        merge_pad(slow.dead_zone_pad(*lock(&LIVE_PAD)), kb)
-    }
-}
-
-/// Keys held down in the host window (macOS), kept by its event loop.
-static LIVE: Mutex<std::collections::BTreeSet<u8>> = Mutex::new(std::collections::BTreeSet::new());
+/// Keys held down in the host window (macOS), kept by its event loop, and their presses until the title reads them.
+static LIVE: Mutex<press::Keys> = Mutex::new(press::Keys::new());
 
 /// A key went down or up in the host window; `vk` is a Windows virtual key.
 pub fn set_live_key(vk: u8, down: bool) {
-    let mut live = lock(&LIVE);
     if down {
         button_hints::used(button_hints::Device::Keys);
-        live.insert(vk);
-    } else {
-        live.remove(&vk);
     }
+    lock(&LIVE).event(key_of(vk), down);
 }
 
-/// The window lost focus: no key is held any more.
+/// The window lost focus: no key is held any more, and no press waits for the title.
 pub fn release_live_keys() {
-    lock(&LIVE).clear();
+    lock(&LIVE).release();
 }
 
-/// Whether virtual key `vk` is currently held in the live macOS key set.
+/// Whether virtual key `vk` is down in the host window now. A press that only waits for the title is not.
 pub fn is_live_key_down(vk: u8) -> bool {
-    lock(&LIVE).contains(&vk)
+    lock(&LIVE).is_down(vk)
 }
 
 /// The mouse in the host window (macOS), kept by its event loop.
@@ -1129,11 +1152,11 @@ pub fn set_live_mouse_button(button: i64, down: bool) {
     if down {
         button_hints::used(button_hints::Device::Keys);
         mouse.raw.buttons |= bit;
-        if mouse_look_on() {
-            mouse.look.press(bit);
-        }
     } else {
         mouse.raw.buttons &= !bit;
+    }
+    if mouse_look_on() {
+        mouse.look.button(bit, down);
     }
 }
 
@@ -1303,18 +1326,8 @@ fn vk_to_scan_code(vk: u8) -> u32 {
     }
 }
 
-/// `scripted` (`BAREMETAL_KEYS`) and the live keys, OR-ed: each key once.
-fn held(mut vks: Vec<u8>) -> Vec<KeyState> {
-    vks.extend(lock(&LIVE).iter());
-    vks.sort_unstable();
-    vks.dedup();
-    vks.into_iter()
-        .map(|vk| KeyState {
-            scan_code: vk_to_scan_code(vk),
-            virtual_key: vk,
-            ..Default::default()
-        })
-        .collect()
+fn key_of(virtual_key: u8) -> KeyState {
+    KeyState { scan_code: vk_to_scan_code(virtual_key), virtual_key, ..Default::default() }
 }
 
 fn host() -> Box<dyn Source> {
@@ -1323,9 +1336,12 @@ fn host() -> Box<dyn Source> {
         fn pad(&mut self, _: usize) -> Option<PadState> {
             None
         }
-        /// The window's live keys and the scripted ones, together.
+        /// The scripted keys; the window's come by events.
         fn keys(&mut self) -> Vec<KeyState> {
-            held(scripted())
+            scripted().into_iter().map(key_of).collect()
+        }
+        fn presses(&self) -> &'static Mutex<press::Keys> {
+            &LIVE
         }
         /// The window's mouse, with `BAREMETAL_MOUSE`.
         fn mouse(&mut self) -> Option<MouseState> {
@@ -1422,8 +1438,10 @@ extern "system" fn current_reading(
             Some(i) => newest(i).map(|_| i),
         }
     };
-    if handed == Some(FALLBACK) && !out.is_null() {
-        state.sample_mouse_look(&hub.devices);
+    match handed {
+        Some(FALLBACK) if !out.is_null() => state.read_stand_in(&hub.devices),
+        Some(KEYBOARD) if !out.is_null() => state.read_keyboard(&hub.devices),
+        _ => {}
     }
     let found = handed.and_then(|i| state.slots[i].history.back());
     tracing::trace!(
@@ -2032,6 +2050,26 @@ mod tests {
         }
     }
 
+    /// The window's keys, beside those a script holds.
+    struct Scripted(Arc<Mutex<Vec<u8>>>);
+
+    impl Source for Scripted {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            held(lock(&self.0).clone())
+        }
+        fn presses(&self) -> &'static Mutex<press::Keys> {
+            &LIVE
+        }
+        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+    }
+
+    fn held(vks: Vec<u8>) -> Vec<KeyState> {
+        vks.into_iter().map(key_of).collect()
+    }
+
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))));
@@ -2388,7 +2426,18 @@ mod tests {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         release_live_keys();
         release_live_pad();
-        let pad_of = |scripted: Vec<u8>| fallback(&held(scripted));
+        let script = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(Box::new(Scripted(Arc::clone(&script))));
+        // A frame of the title later, past what reads close together share.
+        let pad_of = |scripted: Vec<u8>| {
+            std::thread::sleep(Duration::from_millis(16));
+            *lock(&script) = scripted;
+            hub.poll();
+            let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let pad = pad(reading);
+            release(reading);
+            pad
+        };
         set_live_key(b'W', true);
         set_live_key(0x20, true); // Space
         set_live_key(0x1B, true); // Esc
@@ -2406,6 +2455,7 @@ mod tests {
         assert_eq!(pad_of(vec![]).buttons, B | MENU | RIGHT);
         release_live_keys();
         assert_eq!(pad_of(vec![b'X']), PadState { buttons: X, ..Default::default() });
+        assert_eq!(pad_of(vec![]), PadState::default());
     }
 
     #[test]

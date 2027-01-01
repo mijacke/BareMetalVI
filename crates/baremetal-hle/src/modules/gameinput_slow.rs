@@ -12,6 +12,8 @@
 //! after). Triggers show their highest value since the last reading; sticks
 //! the latest value. Readings handed out within `LATCH_HOLD` of each other
 //! agree. With no reading handed out for `LATCH_MAX` the latch lets go.
+//! It is the controllers' alone: keys and mouse buttons are remembered from
+//! their events on, always ([`super::press`], #1245).
 //!
 //! `BAREMETAL_STICK_DEADZONE=<share>` (for example 0.15): host pad sticks within
 //! that share of full travel of the centre read as centred, and the rest of
@@ -22,15 +24,15 @@
 
 use super::{FALLBACK, PADS, PadState};
 
-/// Devices with a latch: the host pads and the keyboard's stand-in pad.
+/// Devices with a latch: the host pads and the controller in the stand-in pad.
 const LATCHED: usize = FALLBACK + 1;
 const _: () = assert!(FALLBACK == PADS);
 
 /// Reads of one device this close together (µs) see the same buttons.
-const LATCH_HOLD: u64 = 15_000;
+pub(super) const LATCH_HOLD: u64 = 15_000;
 /// With no reading handed out for this long (µs) the latch lets go, so that a
 /// title that stops asking for a pad never finds a button stuck down.
-const LATCH_MAX: u64 = 2_000_000;
+pub(super) const LATCH_MAX: u64 = 2_000_000;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Latch {
