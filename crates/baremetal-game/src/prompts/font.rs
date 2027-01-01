@@ -11,7 +11,7 @@ use std::ffi::c_void;
 
 use baremetal_formats::gfx::{Contour, Edge};
 
-use super::{EmPoint, Glyph};
+use super::{EmPoint, Glyph, census};
 
 /// The faces asked for, by PostScript name, in order: a heavy face for letters, like the letters of
 /// the title's own button pictures, and one for the arrows and the signs of Enter and Backspace
@@ -140,9 +140,13 @@ impl Fonts {
     }
 
     /// The character's outline, from the first face that has one the title's shapes can show
-    /// ([`wound`]). Without any its icons keep the title's pictures.
+    /// ([`wound`]). Without any the census counts it, and its icons keep the title's pictures.
     pub(super) fn glyph(&self, character: char) -> Option<Glyph> {
-        self.0.iter().find_map(|font| glyph(font, character))
+        let found = self.0.iter().find_map(|font| glyph(font, character));
+        if found.is_none() {
+            census::letter_missing(character);
+        }
+        found
     }
 }
 
