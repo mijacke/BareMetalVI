@@ -37,6 +37,9 @@ mod play;
 mod bound;
 #[path = "gameinput_press.rs"]
 mod press;
+#[cfg(test)]
+#[path = "gameinput_press_tests.rs"]
+mod press_tests;
 #[path = "gameinput_ramp.rs"]
 mod ramp;
 #[path = "gameinput_camera.rs"]
@@ -551,18 +554,23 @@ impl Hub {
         }
     }
 
-    /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>) -> &'static Hub {
+    /// A hub over the host's input, set up as the switches and the controls file say.
+    fn open(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        {
-            let mut state = hub.state();
-            state.slow = slow::Slow::from_env();
-            state.stand_in = baremetal_core::switches::MOUSE.var().as_deref() != Ok("only");
-            if mouse_look_on() {
-                state.mouse_sensitivity = Some(mouse_sensitivity());
-            }
-            state.bound = Bound::open();
+        let mut state = hub.state();
+        state.slow = slow::Slow::from_env();
+        state.stand_in = baremetal_core::switches::MOUSE.var().as_deref() != Ok("only");
+        if mouse_look_on() {
+            state.mouse_sensitivity = Some(mouse_sensitivity());
         }
+        state.bound = Bound::open();
+        drop(state);
+        hub
+    }
+
+    /// [`Self::open`], polled from now on.
+    fn start(source: Box<dyn Source>) -> &'static Hub {
+        let hub = Hub::open(source);
         hub.poll();
         std::thread::spawn(move || {
             loop {
