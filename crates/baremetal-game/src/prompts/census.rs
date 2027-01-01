@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use baremetal_formats::gfx::{Change, Movie, Sprite};
 
-use super::{ICON_CLASS, Style, controls, icon_number, still_shapes, uses};
+use super::{ICON_CLASS, Style, controls, icon_number, read_icons, still_shapes, uses};
 
 mod sheet;
 
@@ -40,6 +40,8 @@ enum Why {
     UnreadMovie,
     /// No gamepad control is known for its number.
     UnknownNumber,
+    /// The drawing takes another class for its number, or its sprite for another number.
+    TakenForAnother,
     /// No key look drew it: its control has no key in any, or a letter without an outline.
     LeftByEveryKeyLook,
     /// No icon movie read so far has its number.
@@ -72,6 +74,12 @@ fn icons(bytes: &[u8]) -> Option<(BTreeMap<u32, Icon>, usize)> {
             && movie.shape_counts().get(shape) == Some(&1)
     };
     let sprites: HashMap<u16, &Sprite> = sprites.iter().map(|s| (s.id, s)).collect();
+    // What the drawing takes each number for, which goes by more than the title's own classes.
+    let taken = read_icons(bytes).map_or(Vec::new(), |read| read.icons);
+    let taken: HashMap<u32, BTreeSet<u16>> = taken
+        .into_iter()
+        .map(|(number, shapes)| (number, shapes.into_iter().collect()))
+        .collect();
     let (mut icons, mut others) = (BTreeMap::new(), 0);
     for (id, name) in movie.classes()? {
         let number = name.strip_prefix(ICON_CLASS).and(icon_number(name));
@@ -93,7 +101,8 @@ fn icons(bytes: &[u8]) -> Option<(BTreeMap<u32, Icon>, usize)> {
                     (Some(sprite), None) => Some(why_not_still(sprite)),
                     (_, Some(shapes)) if shapes.len() < 2 => Some(Why::FewShapes),
                     (_, Some(shapes)) if !shapes.iter().all(own) => Some(Why::SharesAShape),
-                    _ => (!known).then_some(Why::UnknownNumber),
+                    _ if !known => Some(Why::UnknownNumber),
+                    _ => (taken.get(&number) != Some(&shapes)).then_some(Why::TakenForAnother),
                 },
                 shapes,
             }
@@ -465,6 +474,9 @@ mod tests {
         made.classes.push((100, "other.Class_12".to_owned()));
         made.classes
             .push((100, "platform_xbsx.input_icons.Main_Button_Wide".to_owned()));
+        // Icon 14 has the sprite of icon 13, and another class has number 15 first.
+        made.classes[sprite(14)].0 = made.classes[sprite(13)].0;
+        made.classes.insert(0, (100, "other.Class_15".to_owned()));
         made
     }
 
@@ -477,6 +489,8 @@ mod tests {
             (8, Why::SharesAShape),
             (9, Why::NoSprite),
             (10, Why::SharesAShape),
+            (14, Why::TakenForAnother),
+            (15, Why::TakenForAnother),
             (43, Why::UnknownNumber),
             (57, Why::Moves),
         ])
@@ -487,7 +501,7 @@ mod tests {
         let (icons, others) = icons(&made_up().movie()).unwrap();
 
         assert_eq!(icons.len(), known_icons().len() + 2);
-        assert_eq!(others, 3);
+        assert_eq!(others, 4);
         let kept: BTreeMap<u32, Why> = icons
             .iter()
             .filter_map(|(&number, icon)| Some((number, icon.why?)))
