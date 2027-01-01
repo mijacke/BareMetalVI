@@ -1,6 +1,8 @@
 //! Counts of the title's prompt icons (#1243): which the icon movie has, which of them can be drawn anew and why the
 //! others keep their gamepad picture, and which the title shows. The log then names every prompt that still shows a
 //! gamepad button, and when it was first on screen. Numbers only, never a name or a byte of the movie.
+//!
+//! [`key_cap_sheet`] draws the key caps without the title, to look at their letters.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -9,6 +11,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use baremetal_formats::gfx::{Change, Movie, Sprite};
 
 use super::{ICON_CLASS, Style, controls, icon_number, still_shapes, uses};
+
+mod sheet;
+
+pub use sheet::key_cap_sheet;
 
 /// The most movies, icon numbers and letters kept and logged, far more than the title has.
 const MOST_KEPT: usize = 256;
