@@ -15,8 +15,8 @@
 //! Origin: WinMac, by way of the Silvex engine; changed here in December 2026 and January 2027 (see NOTICE.md).
 
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -26,7 +26,7 @@ use baremetal_loader::native::NativeImage;
 use baremetal_loader::resolution::{Patched, Place, matches};
 use baremetal_rt::{Cpu, Lifted, is_lifted, replace};
 
-use crate::title_state::{map_open, ptr_ok, state_of};
+use crate::title_state::{SeatHold, map_open, ptr_ok, state_of};
 
 /// The map's update, run each frame the map is open.
 const MAP_UPDATE: Place = Place {
@@ -61,6 +61,7 @@ const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 /// The image, once it is known to be the expected build (zero until then).
 pub(crate) static BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_US: AtomicU64 = AtomicU64::new(0);
+static SEAT: Mutex<SeatHold> = Mutex::new(SeatHold::new());
 static MAP_UPDATE_OWN: OnceLock<Lifted> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -115,16 +116,21 @@ fn look() -> TitleState {
     if base == 0 {
         return TitleState::default();
     }
-    let map = map_open(LAST_MAP_US.load(Ordering::Relaxed), now_us());
+    let now = now_us();
+    let map = map_open(LAST_MAP_US.load(Ordering::Relaxed), now);
     // SAFETY: `base` is the verified image; every pointer is checked before it is read through.
     let (playing, seat, unarmed) = unsafe {
         let playing = in_play(base);
         if playing && !map {
-            (true, seat(base), unarmed(base))
+            (true, Some(seat(base)), unarmed(base))
         } else {
             (playing, None, false)
         }
     };
+    let seat = SEAT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .update(seat, now);
     static SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
     let shown = u64::from(map)
         | u64::from(playing) << 1
