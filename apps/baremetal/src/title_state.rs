@@ -55,7 +55,8 @@ pub(crate) fn state_of(map: bool, playing: bool, seat: Option<bool>, unarmed: bo
     }
 }
 
-/// What a read of the title is for, in the order of the reads.
+/// What a read of the title is for, in the order of the reads; then what the title says when the player is not at the
+/// controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// The flags of the menus.
@@ -78,10 +79,18 @@ pub(crate) enum Step {
     Model,
     /// The weapon in hand.
     Weapon,
+    /// The player has no component that could name a vehicle, it says that he is in none, or it names none.
+    NoComponent,
+    NotIn,
+    NoVehicle,
+    /// The vehicle has no driver's seat, nobody sits in it, or somebody else does.
+    NoDriverSeat,
+    SeatEmpty,
+    OtherDriver,
 }
 
 /// The steps' names in the log, in their order.
-const STEPS: [&str; Step::Weapon as usize + 1] = [
+const STEPS: [&str; Step::OtherDriver as usize + 1] = [
     "flags",
     "player",
     "comps",
@@ -93,6 +102,12 @@ const STEPS: [&str; Step::Weapon as usize + 1] = [
     "peds",
     "model",
     "weapon",
+    "no_component",
+    "not_in",
+    "no_vehicle",
+    "no_driver_seat",
+    "seat_empty",
+    "other_driver",
 ];
 
 /// Why a poll's reads do not show the player at the controls of a vehicle.
@@ -232,12 +247,14 @@ pub(crate) struct Watch {
     hold: SeatHold,
     /// The loss that goes on: when it began, and with what.
     gap: Option<(u64, Miss)>,
+    unarmed: bool,
     map: bool,
     map_closed: Option<u64>,
     shown: Option<(bool, bool, Option<bool>)>,
     pub(crate) reads: Reads,
     looks: u64,
     spent_us: u64,
+    longest_look_us: u64,
     logged: u64,
     seats: SeatCounts,
     maps: MapCounts,
@@ -254,6 +271,7 @@ impl Watch {
         now: u64,
     ) -> TitleState {
         self.count_map(map, now);
+        self.unarmed = unarmed;
         let why = seat.and_then(Result::err);
         let seat = self.seat(seat, now);
         if self.shown.replace((map, playing, seat)) != Some((map, playing, seat)) {
@@ -262,6 +280,7 @@ impl Watch {
                 playing,
                 driving = seat == Some(false),
                 flying = seat == Some(true),
+                unarmed,
                 why = %why.filter(|_| seat.is_none()).map_or_else(|| "-".into(), |why| why.to_string()),
                 "controls: the title's state changed"
             );
@@ -325,7 +344,9 @@ impl Watch {
     /// One look at the title, begun at `begun` and done at `done`. Whether the numbers are due in the log.
     pub(crate) fn looked(&mut self, begun: u64, done: u64) -> bool {
         self.looks += 1;
-        self.spent_us += done.saturating_sub(begun);
+        let spent = done.saturating_sub(begun);
+        self.spent_us += spent;
+        self.longest_look_us = self.longest_look_us.max(spent);
         let due = done.saturating_sub(self.logged) >= LOG_EVERY_US;
         if due {
             self.logged = done;
@@ -340,6 +361,7 @@ impl Watch {
             looks = self.looks,
             reads = reads.made,
             spent_ms = self.spent_us / 1000,
+            longest_look_us = self.longest_look_us,
             refused = %reads.refused,
             unexpected = %reads.unexpected,
             seat_lost = seats.lost,
@@ -349,6 +371,7 @@ impl Watch {
             seat_longest_ms = seats.longest_us / 1000,
             seat_on_foot = %seats.on_foot,
             seat_unread = %seats.unread,
+            unarmed = self.unarmed,
             map_opened = maps.opened,
             map_flips = maps.flips,
             map_gap_ms = map_gap_us / 1000,
@@ -365,7 +388,7 @@ mod tests {
     const PLANE: Option<bool> = Some(true);
     const IN_CAR: Option<Seat> = Some(Ok(CAR));
     const IN_PLANE: Option<Seat> = Some(Ok(PLANE));
-    const ON_FOOT: Option<Seat> = Some(Err(Miss::OnFoot(Step::Driver)));
+    const ON_FOOT: Option<Seat> = Some(Err(Miss::OnFoot(Step::SeatEmpty)));
     const UNREAD: Option<Seat> = Some(Err(Miss::Unread(Step::Vehicle)));
 
     // The four tests of WinMac's `c8ce7540`, where every miss was "on foot".
@@ -453,6 +476,8 @@ mod tests {
     #[test]
     fn the_map_stays_open_from_one_slow_frame_to_the_next() {
         assert!(!map_open(0, 1_000));
+        assert!(map_open(1_000, 500_999));
+        assert!(!map_open(1_000, 501_000));
         let mut watch = Watch::default();
         for frame in 0..10 {
             let drawn = 1_000_000 + frame * 330_000;
@@ -510,7 +535,7 @@ mod tests {
             (4, 1, 2, 1)
         );
         assert_eq!(counts.longest_us, 3_000_000);
-        assert_eq!(counts.on_foot.to_string(), "driver:2");
+        assert_eq!(counts.on_foot.to_string(), "seat_empty:2");
         assert_eq!(counts.unread.to_string(), "vehicle:2");
     }
 
@@ -523,8 +548,14 @@ mod tests {
             .collect();
         assert_eq!(due, [60_000_000, 120_000_000]);
         assert_eq!((watch.looks, watch.spent_us), (150, 150 * 30));
+        watch.looked(151_000_000, 151_050_000);
+        watch.looked(152_000_000, 152_000_010);
+        assert_eq!(watch.longest_look_us, 50_000);
         assert_eq!(PerStep::default().to_string(), "none");
         assert_eq!(Miss::Unread(Step::Weapon).to_string(), "unread:weapon");
-        assert_eq!(Miss::OnFoot(Step::Flags).to_string(), "on_foot:flags");
+        assert_eq!(
+            Miss::OnFoot(Step::OtherDriver).to_string(),
+            "on_foot:other_driver"
+        );
     }
 }

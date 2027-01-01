@@ -374,35 +374,37 @@ impl Title<'_> {
         Ok(Some(comp))
     }
 
-    /// The vehicle that one of the person's components names; `None` if it says that there is none.
-    fn vehicle_by(&mut self, ped: &Ped, by: &InVehicle) -> Result<Option<Entity>, Miss> {
+    /// The vehicle that one of the person's components names.
+    fn vehicle_by(&mut self, ped: &Ped, by: &InVehicle) -> Result<Entity, Miss> {
         let Some(comp) = self.component(by.step, &ped.entity, &ped.comps, by.comp_id)? else {
-            return Ok(None);
+            return Err(Miss::OnFoot(Step::NoComponent));
         };
         if self.byte(by.step, comp + by.flag_at)? & by.flag == 0 {
-            return Ok(None);
+            return Err(Miss::OnFoot(Step::NotIn));
         }
         match self.u64(by.step, comp + by.vehicle_at)? {
-            0 => Ok(None),
-            at => self.entity(Step::Vehicle, at, VEHICLE).map(Some),
+            0 => Err(Miss::OnFoot(Step::NoVehicle)),
+            at => self.entity(Step::Vehicle, at, VEHICLE),
         }
     }
 
-    /// The vehicle the person is in. On foot only if neither component names one and both could be read.
+    /// The vehicle the person is in. On foot only if neither component names one and both could be read; why, the
+    /// first one says.
     fn vehicle_of(&mut self, ped: &Ped) -> Result<Entity, Miss> {
-        let mut unread = None;
-        for by in &IN_VEHICLE {
-            match self.vehicle_by(ped, by) {
-                Ok(Some(vehicle)) => return Ok(vehicle),
-                Ok(None) => {}
-                Err(miss) => unread = unread.or(Some(miss)),
-            }
+        let [first, other] = &IN_VEHICLE;
+        let miss = match self.vehicle_by(ped, first) {
+            Ok(vehicle) => return Ok(vehicle),
+            Err(miss) => miss,
+        };
+        match (miss, self.vehicle_by(ped, other)) {
+            (_, Ok(vehicle)) => Ok(vehicle),
+            (Miss::OnFoot(_), Err(unread @ Miss::Unread(_))) => Err(unread),
+            _ => Err(miss),
         }
-        Err(unread.unwrap_or(Miss::OnFoot(Step::InVehicle)))
     }
 
-    /// The reference to who sits in the driver's seat; `None` if nobody does.
-    fn driver_of(&mut self, vehicle: &Entity) -> Result<Option<u32>, Miss> {
+    /// The reference to who sits in the driver's seat.
+    fn driver_of(&mut self, vehicle: &Entity) -> Result<u32, Miss> {
         let kind = u64::from((vehicle.handle & HANDLE_KIND) >> 17);
         let row_at = self.base + GLOBAL_COMP_REGISTRY + kind * GLOBAL_COMP_REG_STRIDE + REG_STRIDE;
         let row: [u8; 0x64] = self.bytes(Step::Seats, row_at)?;
@@ -419,11 +421,14 @@ impl Title<'_> {
         };
         let seat = self.byte(Step::Driver, seats + SEAT_DRIVER)?;
         if seat == 0xff {
-            return Ok(None);
+            return Err(Miss::OnFoot(Step::NoDriverSeat));
         }
         self.expect(Step::Driver, seat < SEATS)?;
         let ped = self.u32(Step::Driver, seats + SEAT_PEDS + 4 * u64::from(seat))?;
-        Ok((ped & INVALID_HANDLE_IDX != INVALID_HANDLE_IDX).then_some(ped))
+        if ped & INVALID_HANDLE_IDX == INVALID_HANDLE_IDX {
+            return Err(Miss::OnFoot(Step::SeatEmpty));
+        }
+        Ok(ped)
     }
 
     /// Where the person of a reference is, if the pool still has it.
@@ -461,14 +466,12 @@ impl Title<'_> {
     /// Whether the person is at the controls of a vehicle, and of which kind.
     fn seat(&mut self, ped: &Ped) -> Seat {
         let vehicle = self.vehicle_of(ped)?;
-        let Some(driver) = self.driver_of(&vehicle)? else {
-            return Err(Miss::OnFoot(Step::Driver));
-        };
+        let driver = self.driver_of(&vehicle)?;
         let driver = self.ped_from_pool(driver)?;
         if driver != ped.entity.at {
             // Somebody else drives, if it is somebody.
             self.entity(Step::Peds, driver, PED)?;
-            return Err(Miss::OnFoot(Step::Driver));
+            return Err(Miss::OnFoot(Step::OtherDriver));
         }
         Ok(self.is_aircraft(&vehicle))
     }
@@ -652,6 +655,29 @@ mod tests {
         look_at(watch, made.base, &|at, out| made.read(at, out), 0, now)
     }
 
+    /// What the reads say of the seat, before anything is held.
+    fn seat_of(made: &Made) -> Seat {
+        let mut title = Title {
+            base: made.base,
+            read: &|at, out| made.read(at, out),
+            reads: &mut Reads::default(),
+        };
+        let player = title.player().expect("in play");
+        let ped = player.and_then(|at| title.ped(at))?;
+        title.seat(&ped)
+    }
+
+    /// In a car that only the other one of the two components names.
+    fn by_the_other_component() -> Made {
+        car().with(|m| {
+            m.put(IN_VEHICLE_COMPS + COMP + 0x10, &[0]);
+            let comp = (0x46, IN_VEHICLE_ALT_COMPS);
+            m.component(PED_SLOTS, PED_COMPS, 5, PED_POOLS, comp);
+            m.put(IN_VEHICLE_ALT_COMPS + COMP + 0xdb2, &[1]);
+            m.point(IN_VEHICLE_ALT_COMPS + COMP + 0xda0, CAR);
+        })
+    }
+
     /// At the wheel at [`START`], then `made` a poll later.
     fn then(made: &Made) -> (Watch, TitleState) {
         let mut watch = Watch::default();
@@ -693,33 +719,29 @@ mod tests {
             let state = first(&made);
             assert_eq!((state.driving, state.flying), (!flying, flying), "{kind}");
         }
-        let no_seat: [(&str, &dyn Fn(&mut Made)); 6] = [
-            ("a passenger", &|m| m.driver(TO_OTHER)),
-            ("nobody in the driver's seat", &|m| m.driver(0xffff_ffff)),
-            ("no driver's seat", &|m| {
-                m.put(SEAT_COMPS + COMP + SEAT_DRIVER, &[0xff])
-            }),
-            ("not in a vehicle", &|m| {
-                m.put(IN_VEHICLE_COMPS + COMP + 0x10, &[0xdf])
-            }),
-            ("no vehicle named", &|m| {
-                m.put_u64(IN_VEHICLE_COMPS + COMP + 0x898, 0)
-            }),
-            ("no such component", &|m| {
+        let no_seat: [(Step, &dyn Fn(&mut Made)); 6] = [
+            (Step::NoComponent, &|m| {
                 m.put(PED_SLOTS + 2 * (5 * PED_COMPS + 0x47), &[0xff; 2])
             }),
+            (Step::NotIn, &|m| {
+                m.put(IN_VEHICLE_COMPS + COMP + 0x10, &[0xdf])
+            }),
+            (Step::NoVehicle, &|m| {
+                m.put_u64(IN_VEHICLE_COMPS + COMP + 0x898, 0)
+            }),
+            (Step::NoDriverSeat, &|m| {
+                m.put(SEAT_COMPS + COMP + SEAT_DRIVER, &[0xff])
+            }),
+            (Step::SeatEmpty, &|m| m.driver(0xffff_ffff)),
+            (Step::OtherDriver, &|m| m.driver(TO_OTHER)),
         ];
-        for (what, change) in no_seat {
-            assert_eq!(first(&car().with(change)), ON_FOOT, "{what}");
+        for (why, change) in no_seat {
+            let made = car().with(change);
+            assert_eq!(first(&made), ON_FOOT, "{why:?}");
+            assert_eq!(seat_of(&made), Err(Miss::OnFoot(why)));
         }
         // The other component that can name the vehicle, when the first does not.
-        let other_way = car().with(|m| {
-            m.put(IN_VEHICLE_COMPS + COMP + 0x10, &[0]);
-            let comp = (0x46, IN_VEHICLE_ALT_COMPS);
-            m.component(PED_SLOTS, PED_COMPS, 5, PED_POOLS, comp);
-            m.put(IN_VEHICLE_ALT_COMPS + COMP + 0xdb2, &[1]);
-            m.point(IN_VEHICLE_ALT_COMPS + COMP + 0xda0, CAR);
-        });
+        let other_way = by_the_other_component();
         assert_eq!(first(&other_way), AT_THE_WHEEL);
         // The other pool of persons, when the first is not there.
         let other_pool = car().with(|m| {
@@ -764,6 +786,11 @@ mod tests {
             let later = see(&mut watch, &gone, START + 3_000_000);
             assert_eq!(later.driving, step == Step::Model, "{step:?} {page:#x}");
         }
+        // The other component: the first one says "not in a vehicle", but that is half an answer.
+        let gone = by_the_other_component().without(IN_VEHICLE_ALT_COMPS);
+        assert_eq!(seat_of(&gone), Err(Miss::Unread(Step::InVehicleAlt)));
+        let gone = by_the_other_component().without(CAR);
+        assert_eq!(seat_of(&gone), Err(Miss::Unread(Step::Vehicle)));
         // The driver is somebody else, who is not there.
         let (watch, state) = then(&car().with(|m| m.driver(TO_OTHER)).without(OTHER));
         assert_eq!(
