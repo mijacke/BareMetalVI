@@ -30,6 +30,14 @@ https://github.com/sahib453/WinMac
     apps/baremetal/src/title_state.rs (its seat hold straight from WinMac, commit c8ce7540, January 2027)
     apps/baremetal/src/button_hints.rs (the method and two image offsets)
 
+Not all of it came by way of Silvex. These parts were ported straight from WinMac in January 2027 and changed here:
+
+    the seat hold in title_state.rs: commit c8ce7540 (WinMac's pull request 539)
+    ramp_steer in gameinput_ramp.rs: crates/winmac-hle/src/modules/gameinput.rs at commit 54821e14
+    the keys by what the player does in gameinput_labels.rs, gameinput_play.rs, prompts.rs, prompts/hook.rs and
+        button_hints.rs: commit 0162d6fb (pull request 552)
+    room for more icon movies in prompts/hook.rs, after commit a68b64a6 (pull request 383)
+
 WinMac's notice adds this term under section 7 b) of the GPL, version 3: whoever passes on any of that code, in
 source or binary form, changed, translated or ported, keeps the two credit lines above in the NOTICE or README of
 what is passed on.
